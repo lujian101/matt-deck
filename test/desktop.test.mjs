@@ -835,19 +835,29 @@ describe('desktop projects watcher', () => {
       debounceMs: 60,
       onProjectsChanged: () => { calls += 1; },
     });
+    const waitFor = async (predicate, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await sleep(20);
+      }
+    };
     try {
       await watcher.ready;
+      // Let macOS FSEvents flush setup mkdir/writeFile events before asserting idle behavior.
+      await sleep(250);
+      calls = 0;
       await fs.writeFile(path.join(rootA, '.scratch', 'feat', 'issues', '.matt-accept-tmp.tmp'), 'tmp');
       await sleep(200);
       assert.equal(calls, 0, 'real temp write is ignored');
 
       await fs.writeFile(path.join(rootA, '.scratch', 'feat', 'issues', '01-real.md'), '# 真实票据\n');
-      await sleep(250);
+      await waitFor(() => calls >= 1);
       assert.ok(calls >= 1, 'real markdown write in .scratch triggers notification');
 
       const afterScratch = calls;
       await fs.writeFile(path.join(rootA, 'GLOSSARY.md'), '# 术语\n');
-      await sleep(250);
+      await waitFor(() => calls > afterScratch);
       assert.ok(calls > afterScratch, 'root markdown write triggers notification');
 
       const afterProject = calls;
@@ -856,11 +866,11 @@ describe('desktop projects watcher', () => {
       assert.equal(calls, afterProject, 'unregistered project is not watched yet');
 
       await fs.writeFile(configPath, JSON.stringify({ projects: [{ id: 'a', root: rootA }, { id: 'b', root: rootB }] }));
-      await sleep(250);
+      await waitFor(() => calls > afterProject);
       assert.ok(calls > afterProject, 'config change notifies');
       const afterConfig = calls;
       await fs.writeFile(path.join(rootB, 'note.md'), '# B updated\n');
-      await sleep(250);
+      await waitFor(() => calls > afterConfig);
       assert.ok(calls > afterConfig, 'newly registered project is watched without restart');
     } finally {
       watcher.close();
