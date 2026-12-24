@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -13,6 +13,11 @@ import {
 } from '../catalog.mjs';
 import { readTicketAssessment } from '../ticket-assessment.mjs';
 import { upsertProject } from '../routes.mjs';
+import { getLocale, setLocale } from '../public/i18n.mjs';
+
+const previousLocale = getLocale();
+beforeEach(() => { setLocale('zh-CN'); });
+afterEach(() => { setLocale(previousLocale); });
 
 // A project whose three documentation directories are directory links to a
 // tree outside it, next to a sibling link to the same target, a code link and a

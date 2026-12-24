@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import {
   expandWildcardPaths,
   isWildcardPath,
@@ -12,6 +12,10 @@ import {
 } from '../catalog.mjs';
 import { computeWatchTargets } from '../desktop/watcher.mjs';
 import { upsertProject } from '../routes.mjs';
+import { getLocale, setLocale } from '../public/i18n.mjs';
+
+const previousLocale = getLocale();
+beforeEach(() => { setLocale('zh-CN'); });
 
 const tempDirs = [];
 
@@ -31,6 +35,7 @@ async function writeTree(root, files) {
 }
 
 afterEach(async () => {
+  setLocale(previousLocale);
   while (tempDirs.length) {
     const dir = tempDirs.pop();
     await fs.rm(dir, { recursive: true, force: true });

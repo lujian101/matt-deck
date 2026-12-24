@@ -18,6 +18,7 @@ async function makeProject() {
   await fs.mkdir(path.join(root, 'secrets'), { recursive: true });
   await fs.mkdir(path.join(root, 'assets'), { recursive: true });
   await fs.writeFile(path.join(root, 'README.md'), '# 项目说明\n', 'utf8');
+  await fs.writeFile(path.join(root, 'CHANGELOG.MD'), '# 变更日志\n', 'utf8');
   await fs.writeFile(path.join(root, 'routes.mjs'), 'const routes = 1;\n', 'utf8');
   await fs.writeFile(path.join(root, 'package.json'), '{"name":"demo"}\n', 'utf8');
   await fs.writeFile(path.join(root, 'docs', 'guide.md'), '# 指南\n', 'utf8');
@@ -183,7 +184,7 @@ describe('markdown renderer heading slugs and outline', () => {
 describe('markdown renderer file references', () => {
   it('recognizes paths, bare filenames, Windows separators and line suffixes', async () => {
     const root = await makeProject();    const source = [
-      '见 routes.mjs:333、./routes.mjs、package.json、README.MD、docs/guide.md、docs\\adr\\0001-docked-panel-replaces-document-modal.md。',
+      '见 routes.mjs:333、./routes.mjs、package.json、CHANGELOG.MD、docs/guide.md、docs\\adr\\0001-docked-panel-replaces-document-modal.md。',
       '',
       'See routes.mjs. Also routes.mjs:333. And docs/guide.md.',
       '',
@@ -192,7 +193,7 @@ describe('markdown renderer file references', () => {
     assert.match(html, /<a href="#" data-doc="routes\.mjs" data-project="demo" class="ref-link ref-code" title="routes\.mjs:333">routes\.mjs:333<\/a>/);
     assert.match(html, /<a href="#" data-doc="routes\.mjs" data-project="demo" class="ref-link ref-code" title="routes\.mjs">\.\/routes\.mjs<\/a>/);
     assert.match(html, /<a href="#" data-doc="package\.json" data-project="demo" class="ref-link ref-code" title="package\.json">package\.json<\/a>/);
-    assert.match(html, /data-doc="README\.MD" data-project="demo" class="ref-link ref-doc"/);
+    assert.match(html, /data-doc="CHANGELOG\.MD" data-project="demo" class="ref-link ref-doc"/);
     assert.match(html, /data-doc="docs\/guide\.md" data-project="demo" class="ref-link ref-doc"/);
     assert.match(html, /<a href="#" data-doc="docs\/adr\/0001-docked-panel-replaces-document-modal\.md" data-project="demo" class="ref-link ref-doc" title="docs\/adr\/0001-docked-panel-replaces-document-modal\.md">docs\\adr\\0001-docked-panel-replaces-document-modal\.md<\/a>/);
     assert.ok(html.includes('See <a href="#" data-doc="routes.mjs" data-project="demo" class="ref-link ref-code" title="routes.mjs">routes.mjs</a>.'));

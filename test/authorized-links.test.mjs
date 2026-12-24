@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -14,6 +14,11 @@ import {
   resolveAuthorizedRoots,
 } from '../catalog.mjs';
 import { upsertProject } from '../routes.mjs';
+import { getLocale, setLocale } from '../public/i18n.mjs';
+
+const previousLocale = getLocale();
+beforeEach(() => { setLocale('zh-CN'); });
+afterEach(() => { setLocale(previousLocale); });
 
 // Boundary of the `allowedLinks` registration: which paths a project may read
 // through directory links that leave its real root. Every rejection below sits

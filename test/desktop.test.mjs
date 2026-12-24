@@ -1406,8 +1406,9 @@ describe('desktop actions security and terminal fallback', () => {
     await fs.writeFile(notes, '# 普通笔记\n\n正文提到 handoff 和交接。\n', 'utf8');
     try {
       const config = { projects: [], handoffs: [] };
-      assert.equal(await resolveAllowedTarget(config, direct, 'open-markdown'), direct);
-      assert.equal(await resolveAllowedTarget(config, direct, 'reveal'), direct);
+      const expectedDirect = await fs.realpath(direct);
+      assert.equal(await resolveAllowedTarget(config, direct, 'open-markdown'), expectedDirect);
+      assert.equal(await resolveAllowedTarget(config, direct, 'reveal'), expectedDirect);
       await assert.rejects(() => resolveAllowedTarget(config, notes, 'open-markdown'), /超出已登记项目范围/);
       await assert.rejects(() => resolveAllowedTarget(config, notes, 'reveal'), /超出已登记项目范围/);
     } finally {
