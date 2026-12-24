@@ -1,0 +1,47 @@
+{
+  "name": "matt-deck",
+  "version": "0.1.0",
+  "description": "Matt Deck：跨项目开发工作台，解析本机 Markdown 工程文档，可视化规格、实施票、依赖图、关键决策与任务进度",
+  "homepage": "https://github.com/lujian101/matt-deck",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lujian101/matt-deck.git"
+  },
+  "bugs": {
+    "url": "https://github.com/lujian101/matt-deck/issues"
+  },
+  "desktopName": "matt-deck.desktop",
+  "license": "MIT",
+  "keywords": [
+    "markdown",
+    "workbench",
+    "issue-tracker",
+    "dependency-graph",
+    "electron",
+    "developer-tools"
+  ],
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "desktop": "electron .",
+    "dist": "node scripts/make-icon.mjs && node scripts/prepare-build.mjs && electron-builder",
+    "update:local": "node scripts/update-local.mjs",
+    "update:auto": "node scripts/update-local.mjs --auto-close",
+    "check": "node --check server.mjs && node --check routes.mjs && node --check markdown-renderer.mjs && node --check catalog.mjs && node --check ticket-assessment.mjs && node --check demo-project.mjs && node --check skills.mjs && node --check skills-upstream.mjs && node --check query.mjs && node --check public/actions.mjs && node --check public/app.js && node --check public/unread.mjs && node --check public/capability-map.mjs && node --check public/context-menu.mjs && node --check public/doc-tree.mjs && node --check public/dock.mjs && node --check public/graph.mjs && node --check public/i18n.mjs && node --check public/icons.mjs && node --check public/locales/en.mjs && node --check public/locales/zh-CN.mjs && node --check public/search.mjs && node --check scripts/launch.mjs && node --check scripts/update-local.mjs && node --check desktop/acceptance.mjs && node --check desktop/actions.mjs && node --check desktop/debug.mjs && node --check desktop/main.mjs && node --check desktop/protocol.mjs && node --check desktop/store.mjs && node --check desktop/preload.cjs && node --check desktop/tray.mjs && node --check desktop/watcher.mjs && node --check scripts/make-icon.mjs && node --check scripts/prepare-build.mjs && node --check scripts/export-public.mjs && node --check test/support/sample-project.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "highlight.js": "^11.13.0",
+    "markdown-it": "^14.1.0"
+  },
+  "devDependencies": {
+    "electron": "45.3.3",
+    "electron-builder": "^26.0.0",
+    "js-yaml": "^4.3.3"
+  }
+}

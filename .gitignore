@@ -1,0 +1,25 @@
+# Dependencies & machine-local workbench config
+node_modules/
+deck.local.json
+deck.local.json.*.tmp
+
+# Desktop runtime data & build output
+/.desktop-data/
+/release/
+/build/seed-deck.json
+/build/build-info.json
+
+# Machine-local agent tool directories & capability aliases (recreate aliases with: python .agents/setup_wiki_links.py)
+/.claude/
+/.codex/
+/.opencode/
+/.zcode/
+
+# Generated artifacts, backups & OS noise
+/.agentic-dev/generated/
+/.agentic-dev/scratch/
+**/__pycache__/
+*.py[cod]
+*.bak
+.DS_Store
+Thumbs.db

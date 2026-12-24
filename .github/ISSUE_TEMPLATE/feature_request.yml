@@ -1,0 +1,58 @@
+name: Feature Request
+description: Suggest an improvement or new capability for Matt Deck.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement. Matt Deck aims to stay **local-first, read-only-by-default, and zero-build** (native ESM + vanilla JS + strict CSP). Please explain the workflow need behind the idea.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What workflow pain point or use case would this solve? Describe what you are trying to accomplish, not just the UI widget.
+      placeholder: When working across multiple repositories, I need to ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, UI, or CLI/API change you have in mind and how it should interact with existing views.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds you currently use, or alternative designs you considered and why they fall short.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Cross-project overview & inbox/bugs
+        - Specs, tickets & dependency graph canvas
+        - Document reading & docked detail panel
+        - Skill capability map & upstream status
+        - Desktop shell, packaging, tray or OS integration
+        - Browser mode & server routing
+        - Internationalization (i18n) / UI language
+        - Public export, CI & contributor tooling
+        - Other
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Boundary check
+      options:
+        - label: I checked `roadmap.md` and existing issues for overlapping plans.
+          required: true
+        - label: This proposal respects local-first, read-only-by-default access (or explicitly explains why any new write entry point is justified and safe).
+          required: true

@@ -1,0 +1,68 @@
+appId: dev.lujian.mattdeck
+productName: MattDeck
+directories:
+  output: release
+  buildResources: build
+asar: false
+files:
+  - package.json
+  - routes.mjs
+  - server.mjs
+  - markdown-renderer.mjs
+  - catalog.mjs
+  - ticket-assessment.mjs
+  - demo-project.mjs
+  - skills.mjs
+  - skills-upstream.mjs
+  - query.mjs
+  - public/**
+  - desktop/**
+  - build/icon.png
+  - build/trayTemplate.png
+  - build/trayTemplate@2x.png
+  # Optional local seed; prepare-build.mjs removes it unless MATT_DECK_INCLUDE_SEED=1.
+  - build/seed-deck.json
+  - build/build-info.json
+win:
+  icon: build/icon.png
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: MattDeck
+mac:
+  icon: build/icon.png
+  category: public.app-category.developer-tools
+  identity: '-'
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+    - target: zip
+      arch:
+        - x64
+        - arm64
+linux:
+  icon: build/icon.png
+  category: Development
+  maintainer: 'lujian <345005607@qq.com>'
+  syncDesktopName: true
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64

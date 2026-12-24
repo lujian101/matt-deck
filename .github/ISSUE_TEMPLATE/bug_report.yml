@@ -1,0 +1,85 @@
+name: Bug Report
+description: Report a reproducible problem in Matt Deck (desktop app or browser mode).
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem with Matt Deck. Please provide enough detail so others can reproduce it locally without access to your private repositories.
+
+        - Matt Deck reads registered project folders read-only by default (the desktop ticket acceptance button is the only write-back entry).
+        - Prebuilt installers are not code-signed yet: Windows SmartScreen's first-launch warning is expected and documented in the README.
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Include OS version and architecture (e.g. x64 or arm64).
+      placeholder: e.g. Windows 11 24H2 x64, macOS 15.2 arm64, Ubuntu 24.04 x64
+    validations:
+      required: true
+
+  - type: dropdown
+    id: edition
+    attributes:
+      label: How are you running Matt Deck?
+      options:
+        - Desktop installer (NSIS .exe / .dmg / .deb)
+        - Desktop portable archive (.zip / .AppImage)
+        - Browser mode (npm start)
+        - Development desktop (npm run desktop)
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: Matt Deck version
+      description: Version from package.json / release tag, or the commit hash if running from source.
+      placeholder: e.g. 0.1.0 or a1b2c3d
+    validations:
+      required: true
+
+  - type: input
+    id: node_version
+    attributes:
+      label: Node.js version
+      description: Run `node -v`. Required for browser mode or running from source; write "prebuilt desktop only" if not applicable.
+      placeholder: e.g. v22.12.0
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps starting from a clean launch. If the issue involves document scanning, describe the directory/file layout or attach a minimal non-private sample.
+      placeholder: |
+        1. Start Matt Deck with ...
+        2. Open project ...
+        3. Click ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: Expected behavior
+      description: What should have happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual_behavior
+    attributes:
+      label: Actual behavior
+      description: What actually happened (error message, blank view, wrong status, crash, etc.)?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console errors, logs, or screenshots
+      description: In browser mode open DevTools (F12) Console/Network. Check for red errors or Content-Security-Policy messages. Remove any private paths or tokens before pasting.
+      render: shell
