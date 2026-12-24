@@ -1804,6 +1804,13 @@ describe('desktop local update script helpers', () => {
 describe('authorized mounts: desktop actions and project watching', () => {
   const dirLink = process.platform === 'win32' ? 'junction' : 'dir';
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const waitFor = async (predicate, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await sleep(20);
+    }
+  };
 
   // A project whose docs and tracker root are directory links to a tree
   // outside it, next to a sibling link to the same target, a code link and
@@ -1964,7 +1971,7 @@ describe('authorized mounts: desktop actions and project watching', () => {
 
       projects = [{ id: 'p1', root, allowedLinks: ['docs', '.scratch'] }];
       configWatcher().emitChange('deck.json');
-      await sleep(100);
+      await waitFor(() => target('docs') && target('.scratch') && target('team-inbox'));
       const docsWatcher = target('docs');
       const scratchWatcher = target('.scratch');
       assert.ok(docsWatcher && docsWatcher.options.recursive === true, 'registered docs mount is watched recursively');
@@ -1974,7 +1981,7 @@ describe('authorized mounts: desktop actions and project watching', () => {
 
       projects = [{ id: 'p1', root }];
       configWatcher().emitChange('deck.json');
-      await sleep(100);
+      await waitFor(() => docsWatcher.closed && scratchWatcher.closed && target('team-inbox').closed);
       assert.ok(docsWatcher.closed, 'revoked docs mount watcher is closed on the next sync');
       assert.ok(scratchWatcher.closed, 'revoked tracker mount watcher is closed on the next sync');
       assert.ok(target('team-inbox').closed, 'adopted declaration directory watcher is closed again');
@@ -1999,7 +2006,7 @@ describe('authorized mounts: desktop actions and project watching', () => {
     try {
       await watcher.ready;
       await fs.writeFile(path.join(root, '.scratch', 'feat', 'issues', '02-real.md'), '# 真实写入\n');
-      await sleep(300);
+      await waitFor(() => calls >= 1);
       assert.ok(calls >= 1, 'a real write inside the authorized junction mount triggers the debounced refresh');
 
       const soFar = calls;
