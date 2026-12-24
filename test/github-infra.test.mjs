@@ -117,11 +117,17 @@ test('.gitattributes pins LF checkout for text files and binary handling for ima
 });
 
 const PUBLIC_REPO_URL = 'https://github.com/lujian101/matt-deck';
-const SCREENSHOTS = [
+const EN_SCREENSHOTS = [
   'docs/screenshots/overview-dark.png',
   'docs/screenshots/graph-canvas.png',
   'docs/screenshots/capability-map.png',
 ];
+const ZH_SCREENSHOTS = [
+  'docs/screenshots/overview-dark-zh.png',
+  'docs/screenshots/graph-canvas-zh.png',
+  'docs/screenshots/capability-map-zh.png',
+];
+const ALL_SCREENSHOTS = [...EN_SCREENSHOTS, ...ZH_SCREENSHOTS];
 const PUBLIC_EXPORTED_FILES = new Set(
   exportPublic({ outDir: path.join(os.tmpdir(), 'matt-deck-readme-dry-run-unused'), dryRun: true }).files,
 );
@@ -149,13 +155,13 @@ test('package.json exposes consistent public repository, homepage and bugs metad
   assert.deepEqual(pkg.bugs, { url: `${PUBLIC_REPO_URL}/issues` }, 'bugs.url points at the GitHub issues page');
 });
 
-test('three demo-project screenshots exist as high-resolution compressed PNGs under 500 KB and are exported publicly', () => {
+test('six demo-project screenshots (en and zh-CN) exist as high-resolution compressed PNGs under 500 KB and are exported publicly', () => {
   const exported = PUBLIC_EXPORTED_FILES;
   const shotsDir = path.join(REPO_ROOT, 'docs', 'screenshots');
   const entries = fs.existsSync(shotsDir) ? fs.readdirSync(shotsDir).filter(name => name.endsWith('.png')) : [];
-  assert.deepEqual([...entries].sort(), SCREENSHOTS.map(p => path.basename(p)).sort(), 'docs/screenshots contains exactly the 3 ticket PNGs');
+  assert.deepEqual([...entries].sort(), ALL_SCREENSHOTS.map(p => path.basename(p)).sort(), 'docs/screenshots contains exactly the 3 English and 3 Chinese PNGs');
 
-  for (const rel of SCREENSHOTS) {
+  for (const rel of ALL_SCREENSHOTS) {
     const abs = path.join(REPO_ROOT, ...rel.split('/'));
     assert.ok(fs.existsSync(abs), `screenshot exists: ${rel}`);
     const buf = fs.readFileSync(abs);
@@ -168,12 +174,15 @@ test('three demo-project screenshots exist as high-resolution compressed PNGs un
   }
 });
 
-test('both READMEs render all 3 screenshots, point clone links at the real GitHub repo and keep SmartScreen guidance', () => {
-  for (const rel of ['README.md', 'README.zh-CN.md']) {
+test('both READMEs render language-matched screenshots, attribute mattpocock/skills with the adaptive logo, point clone links at the real GitHub repo and keep SmartScreen guidance', () => {
+  for (const [rel, shots] of [['README.md', EN_SCREENSHOTS], ['README.zh-CN.md', ZH_SCREENSHOTS]]) {
     const doc = readRepoFile(rel);
-    for (const shot of SCREENSHOTS) {
+    for (const shot of shots) {
       assert.ok(doc.includes(`](${shot})`), `${rel} embeds screenshot ${shot} via Markdown image syntax`);
     }
+    assert.ok(doc.includes('https://github.com/mattpocock/skills'), `${rel} links to mattpocock/skills`);
+    assert.ok(doc.includes('skills-repo-dark_2x.png'), `${rel} includes dark-mode mattpocock/skills logo`);
+    assert.ok(doc.includes('skill-repo-light_2x.png'), `${rel} includes light-mode mattpocock/skills logo`);
     assert.doesNotMatch(doc, /<your-repo-url>/, `${rel} has no <your-repo-url> placeholder`);
     assert.ok(doc.includes(`git clone ${PUBLIC_REPO_URL}.git`), `${rel} shows a working git clone command for the real repo`);
     assert.ok(doc.includes(`](${PUBLIC_REPO_URL}/releases)`), `${rel} links to the GitHub Releases page`);

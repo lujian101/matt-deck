@@ -2,7 +2,19 @@
 
 [中文说明](README.zh-CN.md)
 
-A local-first, read-only-by-default developer workbench for visualizing projects managed with [Matt Pocock's agent skills](https://github.com/mattpocock/skills) — specs, implementation tickets, dependency graphs, wayfinder maps, ADRs, glossaries, handoffs, and skill upstream status in one place.
+<p>
+  <a href="https://github.com/mattpocock/skills">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://res.cloudinary.com/total-typescript/image/upload/v1777382277/skills-repo-dark_2x.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://res.cloudinary.com/total-typescript/image/upload/v1777382277/skill-repo-light_2x.png">
+      <img alt="mattpocock/skills" src="https://res.cloudinary.com/total-typescript/image/upload/v1777382277/skill-repo-light_2x.png" width="220">
+    </picture>
+  </a>
+</p>
+
+> Unofficial local companion workbench built for [mattpocock/skills](https://github.com/mattpocock/skills) (*Skills for Real Engineers* by Matt Pocock).
+
+A local-first, read-only-by-default developer workbench for visualizing projects managed with Matt Pocock's agent skills — specs, implementation tickets, dependency graphs, wayfinder maps, ADRs, glossaries, handoffs, and skill upstream status in one place.
 
 ![Matt Deck dark overview with the built-in sample project](docs/screenshots/overview-dark.png)
 

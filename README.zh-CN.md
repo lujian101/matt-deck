@@ -2,17 +2,29 @@
 
 [English README](README.md)
 
+<p>
+  <a href="https://github.com/mattpocock/skills">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://res.cloudinary.com/total-typescript/image/upload/v1777382277/skills-repo-dark_2x.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://res.cloudinary.com/total-typescript/image/upload/v1777382277/skill-repo-light_2x.png">
+      <img alt="mattpocock/skills" src="https://res.cloudinary.com/total-typescript/image/upload/v1777382277/skill-repo-light_2x.png" width="220">
+    </picture>
+  </a>
+</p>
+
+> 面向 [mattpocock/skills](https://github.com/mattpocock/skills)（Matt Pocock 的 *Skills for Real Engineers*）打造的本地配套工作台（社区非官方项目）。
+
 跨项目开发工作台：浏览本机已登记项目的规格、实施票、依赖图、探索地图、关键决策、通用语言表、交接文档、任务进度和技能信息，并在桌面版登记人工验收结果。产品演进路线见 [roadmap.md](roadmap.md)，工程与贡献约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 界面预览
 
-以下截图均基于内置「示例项目」生成（界面支持 `中 / EN` 中英文切换与深浅主题切换）：
+以下截图均基于内置中文「示例项目」生成（界面支持 `中 / EN` 中英文切换与深浅主题切换）：
 
-![Matt Deck 深色主题总览（内置示例项目）](docs/screenshots/overview-dark.png)
+![Matt 工作台深色主题总览（内置中文示例项目）](docs/screenshots/overview-dark-zh.png)
 
-![实施票依赖关系画布（依赖链与状态）](docs/screenshots/graph-canvas.png)
+![实施票依赖关系画布（中文示例项目依赖链与状态）](docs/screenshots/graph-canvas-zh.png)
 
-![技能能力大地图（含上游同步状态）](docs/screenshots/capability-map.png)
+![技能能力大地图（中文界面与上游同步状态）](docs/screenshots/capability-map-zh.png)
 
 ## 桌面版（日常使用）
 
