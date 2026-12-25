@@ -64,7 +64,7 @@ Before submitting a change, check every item that applies:
 - Write tests against observable public interfaces (HTTP routes, exported functions, CLI exit codes and outputs) rather than private internals.
 - **Self-contained temporary fixtures**: create temporary directories with `fs.mkdtempSync(path.join(os.tmpdir(), '<prefix>-'))` and clean them up in `t.after(() => fs.rmSync(dir, { recursive: true, force: true }))`.
 - Do **not** rely on real files from `.agentic-dev/`, `.scratch/`, or `.agents/` in this repository inside unit tests — those directories are private process directories and do not exist in clean public clones. The one deliberate exception is `test/project-manager-skill.test.mjs`, which tests a maintainer-local skill under `.agents/skills/project-manager-dispatch/` when present and explicitly skips with `t.skip(...)` when `.agents/` is absent (e.g. in a public export).
-- Run `npm run check` and `npm test` locally before pushing. GitHub Actions (`.github/workflows/ci.yml`) runs both on `windows-latest`, `macos-latest`, and `ubuntu-latest` with Node.js 22. `.gitattributes` pins LF checkout for text files (`* text=auto eol=lf`) and binary handling for images so Windows `core.autocrlf=true` checkouts do not break line-ending-sensitive tests.
+- Run `npm run check` and `npm test` locally before pushing. GitHub Actions (`.github/workflows/ci.yml`) runs both on `windows-latest`, `macos-15-intel`, and `ubuntu-latest` with Node.js 22 (macOS is pinned to the standard Intel runner pool instead of `macos-latest`, which currently targets the capacity-constrained ARM64 pool). `.gitattributes` pins LF checkout for text files (`* text=auto eol=lf`) and binary handling for images so Windows `core.autocrlf=true` checkouts do not break line-ending-sensitive tests.
 
 ## Public repository export boundary
 
@@ -116,7 +116,7 @@ node scripts/sync-public.mjs --target /path/to/existing-public-clone --message "
 
 ## CI and release automation
 
-- **Continuous integration (`.github/workflows/ci.yml`)**: runs on every `push` and `pull_request` across `windows-latest`, `macos-latest`, and `ubuntu-latest` with Node.js 22 (`npm ci`, `npm run check`, `npm test`). It has read-only repository permissions and uses no secrets.
+- **Continuous integration (`.github/workflows/ci.yml`)**: runs on every `push` and `pull_request` across `windows-latest`, `macos-15-intel`, and `ubuntu-latest` with Node.js 22 (`npm ci`, `npm run check`, `npm test`). It has read-only repository permissions and uses no secrets. macOS is pinned to `macos-15-intel` because `macos-latest` currently targets ARM64 (`arm64`) hosted runners that suffer capacity queue timeouts (`job was not acquired by Runner`); `macos-15-intel` runs in the standard x64 pool and `electron-builder.yml` still cross-builds both `x64` and `arm64` macOS packages during releases.
 - **Release pipeline (`.github/workflows/release.yml`)**: runs only when a `v*` tag is pushed:
   - A build matrix on Windows, macOS, and Linux runs `npm ci`, `npm run check`, and `npm test`, then builds unsigned desktop packages (`npm run dist -- --publish never` with `MATT_DECK_INCLUDE_SEED: '0'` and `CSC_IDENTITY_AUTO_DISCOVERY: 'false'`).
   - A verification step fails the build if `build/seed-deck.json` exists in the workspace or inside packaged resources, so maintainer-local project paths cannot ship in public installers.

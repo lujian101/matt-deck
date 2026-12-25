@@ -43,7 +43,7 @@ test('markdown renderer root module and highlight.js runtime dependency are wire
 
 test('ci.yml runs syntax checks and unit tests on Windows, macOS and Linux', async () => {
   const ci = await read('.github/workflows/ci.yml');
-  for (const runner of ['windows-latest', 'macos-latest', 'ubuntu-latest']) {
+  for (const runner of ['windows-latest', 'macos-15-intel', 'ubuntu-latest']) {
     assert.match(ci, new RegExp(runner));
   }
   assert.match(ci, /node-version:\s*22/);
@@ -57,7 +57,7 @@ test('ci.yml runs syntax checks and unit tests on Windows, macOS and Linux', asy
 test('release.yml builds three platforms on version tags and uploads a seed-free draft release', async () => {
   const release = await read('.github/workflows/release.yml');
   assert.match(release, /tags:\s*\n\s*-\s*['"]?v\*/);
-  for (const runner of ['windows-latest', 'macos-latest', 'ubuntu-latest']) {
+  for (const runner of ['windows-latest', 'macos-15-intel', 'ubuntu-latest']) {
     assert.match(release, new RegExp(runner));
   }
   assert.match(release, /npm ci/);

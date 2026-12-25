@@ -53,7 +53,7 @@ test('all GitHub workflow files parse as valid YAML and ci.yml covers Windows, m
 
   const job = ci.jobs?.test;
   assert.ok(job, 'ci.yml defines a test job');
-  assert.deepEqual([...job.strategy.matrix.os].sort(), ['macos-latest', 'ubuntu-latest', 'windows-latest']);
+  assert.deepEqual([...job.strategy.matrix.os].sort(), ['macos-15-intel', 'ubuntu-latest', 'windows-latest']);
   const steps = job.steps.map(step => String(step.run ?? ''));
   for (const cmd of ['npm ci', 'npm run check', 'npm test']) {
     assert.ok(steps.some(run => run.trim() === cmd), `ci.yml runs exact command: ${cmd}`);
