@@ -61,6 +61,8 @@ Matt Deck reads those Markdown files directly from disk with **zero external acc
 
 ## Quick Start
 
+> Full install, upgrade, data-directory, and source deployment details: see the [Deployment Guide](docs/deployment.md) (or [中文部署指南](docs/deployment.zh-CN.md)).
+
 ### Prerequisites
 
 - **Node.js >= 22**
@@ -70,11 +72,11 @@ Matt Deck reads those Markdown files directly from disk with **zero external acc
 ```bash
 git clone https://github.com/lujian101/matt-deck.git
 cd matt-deck
-npm install
+npm ci
 npm start
 ```
 
-Open `http://127.0.0.1:4317` in your browser. On first launch, click **加载示例项目 (Load Demo Project)** to try all views immediately, or register any local repository.
+Open `http://127.0.0.1:4317` in your browser. On first launch, click **加载示例项目 (Load Demo Project)** to try all views immediately, or register any local repository. Browser mode is loopback-only by design — do not expose it to a LAN or the public internet.
 
 ### Desktop App (Windows / macOS / Linux)
 
@@ -82,14 +84,14 @@ Download the installer for your platform from the [GitHub Releases page](https:/
 
 | Platform | Installers | Notes |
 |---|---|---|
-| Windows (x64) | `MattDeck Setup <version>.exe` (NSIS installer) and `.zip` (portable) | Extract the portable zip and run `MattDeck.exe`. |
-| macOS (x64 / arm64) | `.dmg` disk image and `.zip` archive | Separate Intel (`x64`) and Apple Silicon (`arm64`) builds. |
-| Linux (x64) | `.AppImage` (portable) and `.deb` package | Make the AppImage executable (`chmod +x`) before running. |
+| Windows (x64) | `MattDeck.Setup.<version>.exe` (NSIS installer) and `MattDeck-<version>-win.zip` (portable) | Extract the portable zip and run `MattDeck.exe`. |
+| macOS (x64 / arm64) | `MattDeck-<version>.dmg` / `MattDeck-<version>-mac.zip` (Intel) and `*-arm64.dmg` / `*-arm64-mac.zip` (Apple Silicon) | Pick the build matching your Mac chip. |
+| Linux (x64) | `matt-deck_<version>_amd64.deb` and `MattDeck-<version>.AppImage` (portable) | Make the AppImage executable (`chmod +x`) before running. |
 
 To run or build the desktop app locally on the current platform:
 
 ```bash
-npm install
+npm ci
 npm run desktop   # Run Electron desktop window in dev mode (hot-reloads public/)
 npm run dist      # Build installers for the current platform into release/
 ```
@@ -123,10 +125,10 @@ The desktop app uses a custom `app://matt` protocol (no local HTTP port opened),
 
 ```bash
 npm run check     # Syntax check across all runtime and script modules
-npm test          # Run built-in node --test suite (488+ tests)
+npm test          # Run built-in node --test suite
 ```
 
-For the capability roadmap, workflow notes, and contribution guidelines, see [roadmap.md](roadmap.md) and [CONTRIBUTING.md](CONTRIBUTING.md).
+For full installation and deployment details see [docs/deployment.md](docs/deployment.md); for the capability roadmap, engineering conventions, and contribution guidelines see [roadmap.md](roadmap.md) and [CONTRIBUTING.md](CONTRIBUTING.md). AI coding agents working on this repository should read [AGENTS.md](AGENTS.md).
 
 ---
 

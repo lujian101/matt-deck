@@ -40,6 +40,31 @@ const PUBLIC_BUILD_FILES = Object.freeze([
   'build/trayTemplate@2x.png',
 ]);
 
+/**
+ * Public root AGENTS.md source: compiled by `ruler` from `.agents-ruler/sources-public/`
+ * into `.agents-ruler/build/AGENTS.md` via `agents.public.json`. Literal `AGENTS.md` files
+ * (including the maintainer's private root `AGENTS.md`) remain excluded from collection.
+ */
+export const PUBLIC_COMPILED_GUIDE = Object.freeze({
+  sourceRel: '.agents-ruler/build/AGENTS.md',
+  targetRel: 'AGENTS.md',
+});
+
+/**
+ * Resolve the source-relative path that produced an exported relative path in sourceRoot.
+ * Uses the ruler-compiled public guide when present; falls back to targetRel itself when
+ * re-exporting an already-exported public checkout (idempotent export).
+ */
+export function sourceRelFor(targetRel, sourceRoot = DEFAULT_SOURCE_ROOT) {
+  if (targetRel === PUBLIC_COMPILED_GUIDE.targetRel) {
+    const compiledAbs = path.join(sourceRoot, ...PUBLIC_COMPILED_GUIDE.sourceRel.split('/'));
+    if (fs.existsSync(compiledAbs) && fs.lstatSync(compiledAbs).isFile()) {
+      return PUBLIC_COMPILED_GUIDE.sourceRel;
+    }
+  }
+  return targetRel;
+}
+
 /** Names that are never exported even if nested inside an allow-listed directory. */
 const EXCLUDED_NAMES = new Set([
   '.git',
@@ -210,12 +235,22 @@ export function exportPublic({ sourceRoot = DEFAULT_SOURCE_ROOT, outDir, dryRun 
   }
   assertSafeTarget(sourceAbs, targetAbs);
 
-  const files = collectPublicFiles(sourceAbs);
-  const entries = files.map(rel => ({
-    rel,
-    from: path.join(sourceAbs, ...rel.split('/')),
-    to: path.join(targetAbs, ...rel.split('/')),
-  }));
+  const collected = collectPublicFiles(sourceAbs);
+  const files = [...collected];
+  const guideTargetRel = PUBLIC_COMPILED_GUIDE.targetRel;
+  const guideSourceAbs = path.join(sourceAbs, ...sourceRelFor(guideTargetRel, sourceAbs).split('/'));
+  if (!files.includes(guideTargetRel) && fs.existsSync(guideSourceAbs) && fs.lstatSync(guideSourceAbs).isFile()) {
+    files.push(guideTargetRel);
+    files.sort();
+  }
+  const entries = files.map(rel => {
+    const fromRel = sourceRelFor(rel, sourceAbs);
+    return {
+      rel,
+      from: path.join(sourceAbs, ...fromRel.split('/')),
+      to: path.join(targetAbs, ...rel.split('/')),
+    };
+  });
   const totalBytes = entries.reduce((sum, entry) => sum + fs.statSync(entry.from).size, 0);
   const byArea = {};
   for (const rel of files) {

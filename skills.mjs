@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,12 +6,78 @@ import { fileInside, readMarkdown } from './catalog.mjs';
 import { compareStrings, getLocale, normalizeLocale, t } from './public/i18n.mjs';
 import { gitBlobSha, normalizeEol } from './skills-upstream.mjs';
 
+export const UPSTREAM_SKILL_SOURCE = 'mattpocock/skills';
+
 /** Common global skill directory names, in auto-detection priority order. */
 export const AUTO_SKILL_ROOT_CANDIDATES = [
   path.join('.agents', 'skills'),
   path.join('.claude', 'skills'),
   path.join('.codex', 'skills'),
 ];
+
+/** Canonical global skill root used by `npx skills -g`. */
+export function standardGlobalSkillRoot(homeDir = os.homedir()) {
+  return path.join(homeDir, '.agents', 'skills');
+}
+
+function normalizeComparablePath(targetPath, platform = process.platform) {
+  const raw = String(targetPath ?? '').trim();
+  if (!raw) return '';
+  let resolved;
+  try {
+    resolved = realpathSync(raw);
+  } catch {
+    resolved = path.resolve(raw);
+  }
+  const normalized = resolved.replace(/[\\/]+$/, '');
+  return platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/** Whether `skillRoot` points at the standard global `~/.agents/skills` directory. */
+export function isStandardGlobalSkillRoot(skillRoot, homeDir = os.homedir(), { platform = process.platform } = {}) {
+  const actual = normalizeComparablePath(skillRoot, platform);
+  const expected = normalizeComparablePath(standardGlobalSkillRoot(homeDir), platform);
+  return Boolean(actual) && actual === expected;
+}
+
+/**
+ * Read-only parser for the `npx skills` global lock file (`<parent>/.skill-lock.json`).
+ * Missing or malformed lock files degrade gracefully to an empty result.
+ */
+export async function readSkillLock(skillRoot) {
+  const empty = { exists: false, skills: {}, lastSelectedAgents: [] };
+  const root = String(skillRoot ?? '').trim();
+  if (!root) return empty;
+  const lockPath = path.join(path.dirname(path.resolve(root)), '.skill-lock.json');
+  let raw;
+  try {
+    raw = await fs.readFile(lockPath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return empty;
+    return empty;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+    const skills = parsed.skills && typeof parsed.skills === 'object' && !Array.isArray(parsed.skills)
+      ? parsed.skills
+      : {};
+    const lastSelectedAgents = Array.isArray(parsed.lastSelectedAgents)
+      ? parsed.lastSelectedAgents.filter(item => typeof item === 'string' && item.trim())
+      : [];
+    return { exists: true, skills, lastSelectedAgents };
+  } catch {
+    return empty;
+  }
+}
+
+function classifyManagedBy(lock, id) {
+  const entry = lock?.skills && Object.prototype.hasOwnProperty.call(lock.skills, id) ? lock.skills[id] : null;
+  const source = typeof entry?.source === 'string' && entry.source.trim() ? entry.source.trim() : null;
+  if (!source) return { managedBy: 'untracked', lockSource: null };
+  if (source === UPSTREAM_SKILL_SOURCE) return { managedBy: 'skills-cli', lockSource: UPSTREAM_SKILL_SOURCE };
+  return { managedBy: 'other-source', lockSource: source };
+}
 
 function directoryExists(candidate) {
   try {
@@ -369,6 +435,8 @@ function baseRecord(presence) {
     projectName: null,
     presence,
     upstreamPath: null,
+    managedBy: null,
+    lockSource: null,
   };
 }
 
@@ -386,9 +454,10 @@ function baseRecord(presence) {
  * classification by the local roster registry; the missing section hides.
  * Project-local `.agents/skills/` copies are never scanned.
  */
-export async function skillCatalog({ skillRoot, upstream = null, locale } = {}) {
+export async function skillCatalog({ skillRoot, upstream = null, lock: providedLock = null, locale } = {}) {
   const root = skillRoot || resolveSkillRoot().root;
   const activeLocale = normalizeLocale(locale) || getLocale();
+  const lock = providedLock && typeof providedLock === 'object' ? providedLock : await readSkillLock(root);
   const local = new Map();
   for (const entry of await safeEntries(root)) {
     if (entry.name.startsWith('.')) continue;
@@ -407,6 +476,7 @@ export async function skillCatalog({ skillRoot, upstream = null, locale } = {}) 
       if (copy) {
         installed.push({
           ...baseRecord('installed'),
+          ...classifyManagedBy(lock, item.id),
           id: item.id,
           name: activeLocale === 'en'
             ? copy.metaName || trackedSkillName(item.id, activeLocale)
@@ -467,6 +537,7 @@ export async function skillCatalog({ skillRoot, upstream = null, locale } = {}) 
     if (TRACKED_LABELS.has(name)) {
       installed.push({
         ...baseRecord('installed'),
+        ...classifyManagedBy(lock, name),
         id: name,
         name: activeLocale === 'en'
           ? copy.metaName || trackedSkillName(name, activeLocale)

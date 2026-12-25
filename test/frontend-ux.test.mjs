@@ -39,6 +39,8 @@ import {
   revealScrollLeft,
   shouldRepaintOnHashChange,
   skillPage,
+  skillInstallCommand,
+  skillUpdateCommand,
   sliceAttention,
   specSummaryMarkup,
   syncTaskNoteToggles,
@@ -1187,6 +1189,95 @@ test('app routes skill selections through the docked panel', async () => {
   const dockSource = await publicFile('dock.mjs');
   assert.ok(dockSource.includes('skillNodeDetailMarkup'), 'dock module owns the node quick-reference template');
   assert.ok(dockSource.includes('skillDocDetailMarkup'), 'dock module owns the installed-skill document template');
+});
+
+test('skills page formats scoped copy commands and renders managed badges and job log panel', async () => {
+  assert.equal(
+    skillInstallCommand('wizard'),
+    'npx skills@latest add mattpocock/skills -s wizard -g -y',
+  );
+  assert.equal(
+    skillUpdateCommand({ id: 'tdd', managedBy: 'skills-cli' }),
+    'npx skills@latest update tdd -g -y --source mattpocock/skills',
+  );
+  assert.equal(
+    skillUpdateCommand({ id: 'triage', managedBy: 'untracked' }),
+    'npx skills@latest add mattpocock/skills -s triage -g -y',
+  );
+
+  const skills = [
+    {
+      id: 'tdd',
+      name: '按测试驱动实施',
+      scope: 'global',
+      presence: 'installed',
+      installed: true,
+      managedBy: 'skills-cli',
+      lockSource: 'mattpocock/skills',
+      file: 'C:/Users/me/.agents/skills/tdd/SKILL.md',
+      description: 'TDD skill',
+      upstreamPath: 'engineering/tdd',
+      state: 'update-available',
+    },
+    {
+      id: 'triage',
+      name: '分流外部问题',
+      scope: 'global',
+      presence: 'installed',
+      installed: true,
+      managedBy: 'untracked',
+      lockSource: null,
+      file: 'C:/Users/me/.agents/skills/triage/SKILL.md',
+      description: 'Triage skill',
+      upstreamPath: 'engineering/triage',
+      state: 'update-available',
+    },
+    {
+      id: 'research',
+      name: '调查问题',
+      scope: 'global',
+      presence: 'installed',
+      installed: true,
+      managedBy: 'other-source',
+      lockSource: 'someone/else',
+      file: 'C:/Users/me/.agents/skills/research/SKILL.md',
+      description: 'Research skill',
+      upstreamPath: 'engineering/research',
+      state: 'update-available',
+    },
+  ];
+  const upstream = { reachable: true, stale: false, error: null, commit: 'abc123def456', committedAt: '2026-12-25T00:00:00Z', fetchedAt: '2026-12-25T00:00:00Z', baselineAt: null, baselineCommit: null };
+
+  const html = skillPage({
+    projects: [],
+    skills,
+    skillsUpstream: upstream,
+    handoffs: [],
+    skillsTab: 'installed',
+    skillRoot: 'C:/Users/me/.agents/skills',
+    skillsIsStandardRoot: true,
+    skillsJob: {
+      jobId: 'job-1',
+      action: 'update',
+      adopt: false,
+      skillIds: ['tdd'],
+      command: 'npx skills@latest update tdd -g -y --source mattpocock/skills',
+      running: false,
+      ok: false,
+      cancelled: false,
+      expanded: true,
+      error: 'Command failed',
+      logs: [{ stream: 'stderr', line: 'Network timeout', ts: 1 }],
+    },
+  });
+  assert.ok(html.includes('npx skills@latest update tdd -g -y --source mattpocock/skills'), 'managed copy command is scoped');
+  assert.ok(html.includes('npx skills@latest add mattpocock/skills -s triage -g -y'), 'untracked copy command adopts via add');
+  assert.ok(!html.includes('data-copy="npx skills@latest update"'), 'no unscoped global update command remains');
+  assert.ok(html.includes('未纳管'), 'untracked badge renders');
+  assert.ok(html.includes('其他来源'), 'other-source badge renders');
+  assert.ok(html.includes('data-skill-job-log="1"'), 'expanded job log renders');
+  assert.ok(html.includes('Network timeout'), 'log line renders inside job panel');
+  assert.ok(!html.includes('data-skill-cli-run='), 'browser mode hides desktop-only CLI execute buttons');
 });
 
 function makeDecisionProjects() {

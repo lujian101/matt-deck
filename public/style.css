@@ -1132,6 +1132,59 @@ progress::-moz-progress-bar { background: linear-gradient(90deg, var(--accent), 
 .skill-root-path { overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
 .skill-root-note { flex-basis: 100%; color: var(--amber); font-size: 12px; }
 .skill-root .actions { flex: none; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.skill-actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-top: 2px; }
+.skill-actions .primary-link { color: var(--accent); font-weight: 600; }
+.skill-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-left: 3px solid color-mix(in srgb, var(--amber) 72%, transparent);
+  background: color-mix(in srgb, var(--amber) 6%, var(--panel));
+}
+.skill-notice.is-info {
+  border-left-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  background: color-mix(in srgb, var(--accent) 5%, var(--panel));
+}
+.skill-notice small { color: var(--text); font-size: 12.5px; line-height: 1.5; }
+.skill-job {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  border-left: 3px solid color-mix(in srgb, var(--accent) 72%, transparent);
+}
+.skill-job.is-ok { border-left-color: color-mix(in srgb, var(--green) 72%, transparent); }
+.skill-job.is-cancelled { border-left-color: color-mix(in srgb, var(--amber) 72%, transparent); }
+.skill-job.is-failed { border-left-color: color-mix(in srgb, var(--red) 72%, transparent); }
+.skill-job-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+.skill-job-title { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; min-width: 0; }
+.skill-job-head .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.skill-job-error { color: var(--red); font-size: 12.5px; overflow-wrap: anywhere; }
+.skill-job-log {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .dock-skill-meta { display: grid; gap: 4px; }
 .dock-skill-meta small { color: var(--faint); overflow-wrap: anywhere; }
 

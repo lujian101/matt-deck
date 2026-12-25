@@ -85,8 +85,9 @@ node scripts/export-public.mjs --out /path/to/matt-deck-public --force
 
 Contract guarantees:
 
-- **Included by allow-list**: the nine listed root runtime modules (`server.mjs`, `routes.mjs`, `markdown-renderer.mjs`, `catalog.mjs`, `ticket-assessment.mjs`, `demo-project.mjs`, `skills.mjs`, `skills-upstream.mjs`, `query.mjs`), `start-matt-deck.bat` (referenced by `README.zh-CN.md`), `package.json`, `package-lock.json`, `electron-builder.yml`, `.gitignore`, `.gitattributes`, `README*`, `roadmap.md`, `GLOSSARY.md`, `LICENSE`, `CONTRIBUTING.md`, `.github/`, `desktop/`, `docs/`, `public/`, `scripts/`, `test/`, and only the three tracked icon files `build/icon.png`, `build/trayTemplate.png`, `build/trayTemplate@2x.png`. Other root `.mjs` scripts (for example a local helper script) are **not** exported.
-- **Always excluded (at any depth)**: `.git`, `.agentic-dev/`, `.agents-ruler/`, `.scratch/`, `.agents/`, other local agent tool directories (`.claude/`, `.codex/`, `.opencode/`, `.zcode/`), `deck.local.json` (and temp variants), `AGENTS.md`, `CLAUDE.md`, `*.bak`, `.desktop-data/`, `release/`, `node_modules/`, `build/seed-deck.json`, `build/build-info.json`, `__pycache__`, and compiled Python files (`*.pyc`, `*.pyo`, `*.pyd`).
+- **Included by allow-list**: the nine listed root runtime modules (`server.mjs`, `routes.mjs`, `markdown-renderer.mjs`, `catalog.mjs`, `ticket-assessment.mjs`, `demo-project.mjs`, `skills.mjs`, `skills-upstream.mjs`, `query.mjs`), `start-matt-deck.bat` (referenced by `README.zh-CN.md`), `package.json`, `package-lock.json`, `electron-builder.yml`, `.gitignore`, `.gitattributes`, `README*`, `roadmap.md`, `GLOSSARY.md`, `LICENSE`, `CONTRIBUTING.md`, public `AGENTS.md` (written to the exported root from the **ruler-compiled public guide** `.agents-ruler/build/AGENTS.md`, which is compiled from `.agents-ruler/sources-public/` fragments via `agents.public.json`), `.github/`, `desktop/`, `docs/`, `public/`, `scripts/`, `test/`, and only the three tracked icon files `build/icon.png`, `build/trayTemplate.png`, `build/trayTemplate@2x.png`. Other root `.mjs` scripts (for example a local helper script) and other root Markdown files are **not** exported.
+- **Always excluded (at any depth)**: `.git`, `.agentic-dev/`, `.agents-ruler/` (including `.agents-ruler/build/` as a directory — only its public `AGENTS.md` compilation is mapped to exported root `AGENTS.md`), `.scratch/`, `.agents/`, other local agent tool directories (`.claude/`, `.codex/`, `.opencode/`, `.zcode/`), `deck.local.json` (and temp variants), `CLAUDE.md`, **any literal `AGENTS.md` file in the source tree** (the maintainer's private root `AGENTS.md` and nested `AGENTS.md` files are never copied to public `AGENTS.md`), `*.bak`, `.desktop-data/`, `release/`, `node_modules/`, `build/seed-deck.json`, `build/build-info.json`, `__pycache__`, and compiled Python files (`*.pyc`, `*.pyo`, `*.pyd`).
+- **Generated-file rule for `AGENTS.md`**: no `AGENTS.md` is ever hand-edited. In the maintainer's full workspace, private `AGENTS.md` and `CLAUDE.md` compile from `.agents-ruler/sources/` (`agents.json`), while the public guide compiles from `.agents-ruler/sources-public/` (`agents.public.json`) into `.agents-ruler/build/AGENTS.md`; `ruler.bat apply --yes` compiles both configurations in one run. Export copies the compiled public guide to the exported root `AGENTS.md` (re-exporting an already-exported public checkout without `.agents-ruler/` copies its root `AGENTS.md` unchanged, so export is idempotent). Unit tests verify the `ruler-fingerprint` matches the `sources-public/` fragments and that exported `AGENTS.md` has no private paths or broken links.
 - **Filesystem walk, not git index**: whitelisted directories are walked on the filesystem (so brand-new public files are included before `git add`), which means untracked local notes placed inside `public/`, `docs/`, `test/`, etc. would be picked up. Always audit `--dry-run` output and the printed manifest before initializing a public repository.
 - **No symlinks followed**: symbolic links, directory junctions, and non-regular files are skipped during collection so linked private directories cannot leak into exports. Existing `--out` directories that are themselves symlinks/junctions are refused outright.
 - **Strict CLI option values**: `--out` and `--source` require an explicit directory argument that does not start with `--`; missing or option-like values fail with exit code 1 and write nothing.
@@ -101,11 +102,34 @@ To start or update a clean public checkout:
 3. In the clean export directory, run `npm ci && npm run check && npm test` to confirm external contributors can build and test from a clean checkout.
 4. Initialize a fresh Git repository (`git init`) in the exported directory — never point the export target at your private clone or add a public remote to the private repository.
 
+For subsequent one-way syncs from the source workspace into an **already initialized, clean** public Git working tree, `scripts/sync-public.mjs` mirrors the allow-listed file set without touching `.git` or git-ignored local files (such as `node_modules/` and `release/`):
+
+```bash
+# Read-only preview of added/changed/deleted public files
+node scripts/sync-public.mjs --target /path/to/existing-public-clone --dry-run
+
+# Mirror + run npm run check & npm test in target, then commit locally (add --push to push)
+node scripts/sync-public.mjs --target /path/to/existing-public-clone --message "Sync public files" --push
+```
+
+`sync-public.mjs` refuses dirty target working trees by default (override only deliberately with `--allow-dirty`), refuses targets overlapping the source workspace, refuses `--push` unless `origin` matches the expected public repository (or explicit `--expect-remote`), and when given `--tag vX.Y.Z` verifies the tag equals `v` + target `package.json.version` and does not already exist locally or on `origin` before tagging.
+
+## CI and release automation
+
+- **Continuous integration (`.github/workflows/ci.yml`)**: runs on every `push` and `pull_request` across `windows-latest`, `macos-latest`, and `ubuntu-latest` with Node.js 22 (`npm ci`, `npm run check`, `npm test`). It has read-only repository permissions and uses no secrets.
+- **Release pipeline (`.github/workflows/release.yml`)**: runs only when a `v*` tag is pushed:
+  - A build matrix on Windows, macOS, and Linux runs `npm ci`, `npm run check`, and `npm test`, then builds unsigned desktop packages (`npm run dist -- --publish never` with `MATT_DECK_INCLUDE_SEED: '0'` and `CSC_IDENTITY_AUTO_DISCOVERY: 'false'`).
+  - A verification step fails the build if `build/seed-deck.json` exists in the workspace or inside packaged resources, so maintainer-local project paths cannot ship in public installers.
+  - Build artifacts are uploaded as workflow artifacts (`.exe`/`.zip` for Windows, `.dmg`/`.zip` for macOS `x64` and `arm64`, `.AppImage`/`.deb` for Linux).
+  - The `Draft Release` job downloads all installers, writes release notes with SmartScreen/Gatekeeper first-launch instructions and SHA-256 checksums, and creates (or updates) a **Draft GitHub Release** using `gh release create --draft`.
+- **Draft-first publishing rule**: pushing a tag never publishes a public release automatically. The workflow updates a release **only while it is still a draft**; if the tag already has a published release, the job refuses to overwrite its assets and fails. A maintainer inspects the draft assets, verifies checksums and release notes, and clicks **Publish release** on GitHub.
+- For end-user installation and deployment instructions, see [docs/deployment.md](docs/deployment.md).
+
 ## Commit and pull request conventions
 
 - Keep commits focused on one logical change; do not mix unrelated refactors, formatting churn, or local config edits.
 - Write clear, concise commit subject lines that state the concrete change in imperative form (for example, `Add public export whitelist guard` or `修复停靠面板窄屏宽度收敛`), with optional body lines explaining non-obvious trade-offs.
-- Update user-facing documentation (`README.md`, `README.zh-CN.md`, `roadmap.md`) and `GLOSSARY.md` when you add or rename user-visible capabilities or domain terms. Architectural decisions with lasting trade-offs belong in `docs/adr/`.
+- Update user-facing documentation (`README.md`, `README.zh-CN.md`, `roadmap.md`) and `GLOSSARY.md` when you add or rename user-visible capabilities or domain terms. Update `docs/deployment.md` and `docs/deployment.zh-CN.md` together when install, deployment, data-directory, or packaging behavior changes. Update `AGENTS.md` rules through rule fragments — `.agents-ruler/sources/` for the maintainer workspace and `.agents-ruler/sources-public/` for the public guide — and regenerate with `ruler.bat apply` (never hand-edit generated `AGENTS.md` files). Architectural decisions with lasting trade-offs belong in `docs/adr/`.
 - Open pull requests with a clear description of **what changed**, **why**, and **how it was verified** (`npm run check`, `npm test`, manual browser/desktop verification). Reference an issue if one exists.
 
 ## Reporting bugs and proposing features

@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { renderMarkdown, renderPlainText } from './markdown-renderer.mjs';
 import { dirInside, discoverTempHandoffs, expandWildcardPaths, fileInside, handoffTitle, heading, isAbsoluteInputPath, isTempHandoffFile, isWildcardPath, listProjectDocuments, listProjectKnowledge, MAX_WILDCARD_MATCHES, normalizeWildcardPattern, projectCatalog, readMarkdown, readTextDocument, resolveAuthorizedRoots, slash, tempHandoffPathFromId, within } from './catalog.mjs';
-import { resolveSkillRoot, skillCatalog, parseSkillFrontmatter } from './skills.mjs';
+import { isStandardGlobalSkillRoot, parseSkillFrontmatter, readSkillLock, resolveSkillRoot, skillCatalog, standardGlobalSkillRoot } from './skills.mjs';
 import { attachSkillStates, createUpstreamClient, fetchUpstreamSkillMarkdown, formatGitHubHttpError, upstreamSummary } from './skills-upstream.mjs';
 import { demoProjectDir, demoProjectName, materializeDemoProject } from './demo-project.mjs';
 import { getLocale, normalizeLocale, resolveLocale, t } from './public/i18n.mjs';
@@ -746,7 +746,8 @@ export function createRouter({
           : upstreamResult.cache;
         const config = await readConfig(configOptions);
         const resolvedSkillRoot = effectiveSkillRoot(config);
-        const skills = await skillCatalog({ skillRoot: resolvedSkillRoot.root, upstream, locale: reqLocale });
+        const lock = await readSkillLock(resolvedSkillRoot.root);
+        const skills = await skillCatalog({ skillRoot: resolvedSkillRoot.root, upstream, lock, locale: reqLocale });
         // Baselines written before the local-snapshot semantics (kind 'local')
         // compared against upstream shas and mislabelled stale copies; treat
         // them as absent so re-recording is one visible click away.
@@ -760,6 +761,13 @@ export function createRouter({
           upstream: upstreamInfo,
           skillRoot: resolvedSkillRoot.root,
           skillRootSource: resolvedSkillRoot.source,
+          isStandardGlobalRoot: isStandardGlobalSkillRoot(resolvedSkillRoot.root, homeDir),
+          standardGlobalRoot: standardGlobalSkillRoot(homeDir),
+          lockInfo: {
+            exists: lock.exists,
+            hasSelectedAgents: lock.lastSelectedAgents.length > 0,
+            selectedAgentCount: lock.lastSelectedAgents.length,
+          },
         });
       }
       if (method === 'PUT' && pathname === '/api/settings/skill-root') {
@@ -829,21 +837,39 @@ export function createRouter({
         // project files.
         const snapshot = await getUpstreamSnapshot({});
         if (!snapshot.ok) return json(502, { ok: false, error: upstreamErrorMessage(snapshot, reqLocale) });
+        let targetIds = null;
+        if (String(rawBody ?? '').trim()) {
+          const input = parseJsonBody(contentType, rawBody, reqLocale);
+          if (input && typeof input === 'object' && Array.isArray(input.ids) && input.ids.length) {
+            const cleaned = input.ids.filter(id => typeof id === 'string' && id.trim()).map(id => id.trim());
+            if (cleaned.length) targetIds = new Set(cleaned);
+          }
+        }
         const resolvedSkillRoot = effectiveSkillRoot(await readConfig(configOptions));
         const catalog = await skillCatalog({ skillRoot: resolvedSkillRoot.root, upstream: { skills: snapshot.skills }, locale: reqLocale });
+        const recordedAt = new Date().toISOString();
         const localShas = {};
         for (const item of catalog) {
           if (item.presence === 'installed' && item.sha) localShas[item.id] = item.sha;
         }
         await changeConfig(config => {
+          const existing = config.skillBaseline && config.skillBaseline.kind === 'local' && config.skillBaseline.skills && typeof config.skillBaseline.skills === 'object'
+            ? config.skillBaseline.skills
+            : {};
+          const nextSkills = targetIds ? { ...existing } : localShas;
+          if (targetIds) {
+            for (const id of targetIds) {
+              if (Object.prototype.hasOwnProperty.call(localShas, id)) nextSkills[id] = localShas[id];
+            }
+          }
           config.skillBaseline = {
             kind: 'local',
-            recordedAt: new Date().toISOString(),
+            recordedAt,
             commit: snapshot.commit ?? null,
-            skills: localShas,
+            skills: nextSkills,
           };
         }, configOptions);
-        return json(200, { ok: true, recordedAt: new Date().toISOString(), commit: snapshot.commit ?? null });
+        return json(200, { ok: true, recordedAt, commit: snapshot.commit ?? null });
       }
       if (method === 'POST' && pathname === '/api/projects') {
         const input = parseJsonBody(contentType, rawBody, reqLocale);

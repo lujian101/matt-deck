@@ -3,7 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { getTrackedSkills, parseSkillFrontmatter, resolveSkillRoot, skillCatalog, trackedSkillDescription, trackedSkillName } from '../skills.mjs';
+import {
+  getTrackedSkills,
+  isStandardGlobalSkillRoot,
+  parseSkillFrontmatter,
+  readSkillLock,
+  resolveSkillRoot,
+  skillCatalog,
+  standardGlobalSkillRoot,
+  trackedSkillDescription,
+  trackedSkillName,
+} from '../skills.mjs';
 import {
   attachSkillStates,
   classifyState,
@@ -707,5 +717,87 @@ describe('bilingual skills catalog and upstream errors', () => {
     } finally {
       setLocale(prev);
     }
+  });
+});
+
+describe('skill lock classification and standard global root detection', () => {
+  it('reads .skill-lock.json and degrades cleanly when missing or malformed', async () => {
+    await withTempDir(async home => {
+      const skillsDir = path.join(home, '.agents', 'skills');
+      await fs.mkdir(skillsDir, { recursive: true });
+      assert.deepEqual(await readSkillLock(skillsDir), { exists: false, skills: {}, lastSelectedAgents: [] });
+
+      const lockPath = path.join(home, '.agents', '.skill-lock.json');
+      await fs.writeFile(lockPath, '{bad-json', 'utf8');
+      assert.deepEqual(await readSkillLock(skillsDir), { exists: false, skills: {}, lastSelectedAgents: [] });
+
+      await fs.writeFile(lockPath, JSON.stringify({
+        version: 3,
+        skills: { triage: { source: 'mattpocock/skills' } },
+        lastSelectedAgents: ['codex', '', 42, 'claude-code'],
+      }), 'utf8');
+      const parsed = await readSkillLock(skillsDir);
+      assert.equal(parsed.exists, true);
+      assert.equal(parsed.skills.triage.source, 'mattpocock/skills');
+      assert.deepEqual(parsed.lastSelectedAgents, ['codex', 'claude-code']);
+    });
+  });
+
+  it('matches standardGlobalSkillRoot with Windows case-insensitivity', () => {
+    const home = path.join('C:', 'Users', 'Tester');
+    assert.equal(standardGlobalSkillRoot(home), path.join(home, '.agents', 'skills'));
+    assert.equal(
+      isStandardGlobalSkillRoot(path.join('c:', 'users', 'tester', '.agents', 'skills') + path.sep, home, { platform: 'win32' }),
+      true,
+    );
+    assert.equal(
+      isStandardGlobalSkillRoot(path.join(home, '.claude', 'skills'), home, { platform: 'win32' }),
+      false,
+    );
+    assert.equal(
+      isStandardGlobalSkillRoot('/home/tester/.agents/skills/', '/home/tester', { platform: 'linux' }),
+      true,
+    );
+    assert.equal(
+      isStandardGlobalSkillRoot('/home/Tester/.agents/skills', '/home/tester', { platform: 'linux' }),
+      false,
+    );
+  });
+
+  it('labels installed Matt skills as skills-cli, other-source, or untracked', async () => {
+    await withTempDir(async home => {
+      const skillsDir = path.join(home, '.agents', 'skills');
+      for (const id of ['triage', 'wizard', 'research']) {
+        await fs.mkdir(path.join(skillsDir, id), { recursive: true });
+        await fs.writeFile(path.join(skillsDir, id, 'SKILL.md'), `---\nname: ${id}\ndescription: Desc for ${id}.\n---\n`, 'utf8');
+      }
+      await fs.writeFile(path.join(home, '.agents', '.skill-lock.json'), JSON.stringify({
+        version: 3,
+        skills: {
+          triage: { source: 'mattpocock/skills' },
+          wizard: { source: 'someone/else' },
+        },
+      }), 'utf8');
+      const catalog = await skillCatalog({
+        skillRoot: skillsDir,
+        upstream: {
+          skills: [
+            { id: 'triage', skillPath: 'engineering/triage', sha: 'a' },
+            { id: 'wizard', skillPath: 'engineering/wizard', sha: 'b' },
+            { id: 'research', skillPath: 'engineering/research', sha: 'c' },
+            { id: 'tdd', skillPath: 'engineering/tdd', sha: 'd' },
+          ],
+        },
+      });
+      const byId = new Map(catalog.map(item => [item.id, item]));
+      assert.equal(byId.get('triage').managedBy, 'skills-cli');
+      assert.equal(byId.get('triage').lockSource, 'mattpocock/skills');
+      assert.equal(byId.get('wizard').managedBy, 'other-source');
+      assert.equal(byId.get('wizard').lockSource, 'someone/else');
+      assert.equal(byId.get('research').managedBy, 'untracked');
+      assert.equal(byId.get('research').lockSource, null);
+      assert.equal(byId.get('tdd').managedBy, null);
+      assert.equal(byId.get('tdd').lockSource, null);
+    });
   });
 });

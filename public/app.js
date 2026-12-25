@@ -142,6 +142,11 @@ const state = {
   skillsTab: 'map',
   skillRoot: '',
   skillRootSource: '',
+  skillsIsStandardRoot: false,
+  skillsStandardRoot: '',
+  skillsLockInfo: null,
+  skillsCliStatus: null,
+  skillsJob: null,
   capabilityFilter: 'all',
   selectedCapabilityId: '',
   version: '',
@@ -1582,9 +1587,74 @@ function skillInstallCommand(id) {
   return 'npx skills@latest add mattpocock/skills -s ' + id + ' -g -y';
 }
 
-function skillCard(skill, selectedId = '') {
+function skillUpdateCommand(skill) {
+  if (skill?.managedBy === 'skills-cli') {
+    return 'npx skills@latest update ' + skill.id + ' -g -y --source mattpocock/skills';
+  }
+  return skillInstallCommand(skill.id);
+}
+
+function isSkillsCliReady(viewState = state) {
+  return Boolean(
+    desktop?.runSkillsCli &&
+    viewState.skillsIsStandardRoot &&
+    viewState.skillsCliStatus?.available,
+  );
+}
+
+function updatableManagedSkills(skills) {
+  if (!Array.isArray(skills)) return [];
+  return skills.filter(skill =>
+    skill.presence === 'installed' &&
+    skill.state === 'update-available' &&
+    skill.managedBy === 'skills-cli',
+  );
+}
+
+function skillJobPanel(job) {
+  if (!job) return '';
+  const statusBadge = job.running
+    ? badges(t('skills.jobRunning'), 'blue')
+    : job.cancelled
+      ? badges(t('skills.jobCancelled'), 'orange')
+      : job.ok
+        ? badges(t('skills.jobDone'), 'green')
+        : badges(t('skills.jobFailed'), 'red');
+  const labelKey = job.action === 'install'
+    ? 'skills.jobInstallLabel'
+    : job.adopt
+      ? 'skills.jobAdoptLabel'
+      : 'skills.jobUpdateLabel';
+  const count = Array.isArray(job.skillIds) ? job.skillIds.length : 0;
+  const logLines = Array.isArray(job.logs) && job.logs.length
+    ? job.logs.map(entry => entry.line).join('\n')
+    : t('skills.jobNoLogs');
+  const actions = '<div class="actions">' +
+    (job.running
+      ? '<button class="link" type="button" data-skill-cli-cancel="1"' + (job.stopping ? ' disabled' : '') + '>' + esc(job.stopping ? t('skills.jobStopping') : t('skills.jobStop')) + '</button>'
+      : '') +
+    '<button class="link" type="button" data-skill-job-toggle="1">' + esc(job.expanded ? t('skills.jobHideLog') : t('skills.jobShowLog')) + '</button>' +
+    (!job.running && job.command ? '<button class="link" type="button" data-copy="' + esc(job.command) + '">' + esc(t('skills.jobCopyCommand')) + '</button>' : '') +
+    (!job.running && !job.ok && desktop?.openTerminal && state.skillRoot
+      ? '<button class="link" type="button" data-skill-open-terminal="1">' + esc(t('skills.jobOpenTerminal')) + '</button>'
+      : '') +
+    (!job.running ? '<button class="link" type="button" data-skill-job-dismiss="1">' + esc(t('skills.jobDismiss')) + '</button>' : '') +
+    '</div>';
+  return '<section class="panel skill-job' + (job.running ? ' is-running' : job.ok ? ' is-ok' : job.cancelled ? ' is-cancelled' : ' is-failed') + '" aria-label="' + esc(t('skills.jobAria')) + '">' +
+    '<div class="skill-job-head"><div class="skill-job-title">' + statusBadge +
+    '<strong>' + esc(t(labelKey, { count })) + '</strong>' +
+    (job.command ? '<code class="skill-path">' + esc(job.command) + '</code>' : '') +
+    '</div>' + actions + '</div>' +
+    (job.error && !job.running ? '<small class="skill-job-error">' + esc(job.error) + '</small>' : '') +
+    (job.expanded ? '<pre class="skill-job-log" data-skill-job-log="1">' + esc(logLines) + '</pre>' : '') +
+    '</section>';
+}
+
+function skillCard(skill, selectedId = '', viewState = state) {
   const selectable = Boolean(skill.file);
   const selected = selectable && skill.file === selectedId;
+  const cliReady = isSkillsCliReady(viewState);
+  const jobRunning = Boolean(viewState.skillsJob?.running);
   const nameHtml = selectable
     ? '<button type="button" class="link" data-skill-select="' + esc(skill.file) + '">' + esc(skill.name) + '</button>'
     : esc(skill.name);
@@ -1596,6 +1666,11 @@ function skillCard(skill, selectedId = '') {
   const stateBadge = skill.state && SKILL_STATE_BADGES[skill.state]
     ? badges(t(SKILL_STATE_BADGES[skill.state][0]), SKILL_STATE_BADGES[skill.state][1])
     : '';
+  const managedBadge = skill.presence === 'installed' && skill.managedBy === 'untracked'
+    ? badges(t('skills.managedUntracked'), 'orange')
+    : skill.presence === 'installed' && skill.managedBy === 'other-source'
+      ? '<span class="badge" title="' + esc(t('skills.managedOtherTitle', { source: skill.lockSource || '' })) + '">' + esc(t('skills.managedOtherSource')) + '</span>'
+      : '';
   const upstreamMeta = skill.upstreamPath
     ? '<small class="skill-path">' + esc(t('skills.upstreamPath', { path: skill.upstreamPath })) + '</small>'
     : '';
@@ -1612,26 +1687,44 @@ function skillCard(skill, selectedId = '') {
     : badges(knownInvoked ? t('skills.userInvoked') : t('skills.modelInvoked'), knownInvoked ? 'purple' : 'blue');
   const argumentHint = skill.argumentHint || upstreamInfo?.argumentHint || '';
   const runHint = 'title="' + esc(t('skills.copyRunHint')) + '"';
-  const actions = skill.presence === 'missing'
-    ? '<button class="link" data-copy="' + esc(skillInstallCommand(skill.id)) + '" ' + runHint + '>' + esc(t('skills.copyInstall')) + '</button>' +
+  const busyAttr = jobRunning ? ' disabled' : '';
+  let actions = '';
+  if (skill.presence === 'missing') {
+    actions = (cliReady
+      ? '<button class="link primary-link" type="button" data-skill-cli-run="install" data-skill-id="' + esc(skill.id) + '"' + busyAttr + '>' + esc(t('skills.installAction')) + '</button>'
+      : '') +
+      '<button class="link" data-copy="' + esc(skillInstallCommand(skill.id)) + '" ' + runHint + '>' + esc(t('skills.copyInstall')) + '</button>' +
       (!description
         ? '<button class="link" type="button" data-skill-upstream-info="' + esc(skill.id) + '"' + (infoLoading ? ' disabled' : '') + '>' + esc(infoLoading ? t('skills.fetchingUpstream') : t('skills.fetchUpstream')) + '</button>'
-        : '')
-    : (skill.state === 'update-available'
-        ? '<button class="link" data-copy="npx skills@latest update" ' + runHint + '>' + esc(t('skills.copyUpdate')) + '</button>'
-        : '') +
+        : '');
+  } else {
+    const canCliUpdate = cliReady && skill.managedBy === 'skills-cli' && skill.state === 'update-available';
+    const canCliOverwrite = cliReady && skill.managedBy === 'skills-cli' && skill.state === 'local-modified';
+    const canCliAdopt = cliReady && skill.managedBy === 'untracked' &&
+      (skill.state === 'update-available' || skill.state === 'local-modified' || skill.state === 'unknown-baseline');
+    const showCopyUpdate = skill.managedBy !== 'other-source' &&
+      (skill.state === 'update-available' || (skill.managedBy === 'untracked' && skill.state === 'unknown-baseline'));
+    actions = (canCliUpdate
+      ? '<button class="link primary-link" type="button" data-skill-cli-run="update" data-skill-id="' + esc(skill.id) + '"' + busyAttr + '>' + esc(t('skills.updateAction')) + '</button>'
+      : canCliOverwrite
+        ? '<button class="link" type="button" data-skill-cli-run="overwrite" data-skill-id="' + esc(skill.id) + '"' + busyAttr + '>' + esc(t('skills.overwriteAction')) + '</button>'
+        : canCliAdopt
+          ? '<button class="link" type="button" data-skill-cli-run="adopt" data-skill-id="' + esc(skill.id) + '"' + busyAttr + '>' + esc(t('skills.adoptAction')) + '</button>'
+          : '') +
+      (showCopyUpdate ? '<button class="link" data-copy="' + esc(skillUpdateCommand(skill)) + '" ' + runHint + '>' + esc(t('skills.copyUpdate')) + '</button>' : '') +
       (selectable ? '<button class="link" data-copy="' + esc(skill.file) + '">' + esc(t('skills.copySkillPath')) + '</button>' : '');
+  }
   return '<article class="panel issue skill skill-presence-' + esc(skill.presence) +
     (skill.state ? ' skill-state-' + esc(skill.state) : '') +
     (selected ? ' is-selected' : '') + '"' +
     (selectable ? ' data-skill-select="' + esc(skill.file) + '"' : '') + '><div class="card-top"><span class="row-icon purple">✦</span><div class="skill-badges">' +
-    presence + stateBadge + triggerBadge +
+    presence + stateBadge + managedBadge + triggerBadge +
     (skill.installed && skill.version ? badges(t('skills.version', { version: skill.version }), '') : '') +
     '</div></div><h3>' + nameHtml + '</h3><small>' + esc(skill.id) + '</small><p>' +
     (description ? esc(description) : esc(t('skills.noDescription'))) + '</p>' +
     (skill.installed ? upstreamMeta + '<small class="skill-path">' + esc(t('skills.localPath', { path: skill.file })) + '</small>' : upstreamMeta) +
     (argumentHint ? '<small class="skill-path">' + esc(t('skills.argsHint', { hint: argumentHint })) + '</small>' : '') +
-    actions + '</article>';
+    '<div class="skill-actions">' + actions + '</div></article>';
 }
 
 const CAPABILITY_FILTER_IDS = ['all', 'visualized', 'partial', 'planned', 'session-only'];
@@ -1783,6 +1876,21 @@ function skillPage(viewState = state) {
     '<button type="button" role="tab" data-skills-tab="installed" aria-selected="' + String(activeTab === 'installed') + '" aria-pressed="' + String(activeTab === 'installed') + '">' + esc(t('skills.tabInstalled')) + '</button>' +
     '</div></div>';
   const upstream = viewState.skillsUpstream;
+  const isDesktopCli = Boolean(desktop?.runSkillsCli);
+  const cliReady = isSkillsCliReady(viewState);
+  const updatable = updatableManagedSkills(viewState.skills);
+  const notices = [];
+  if (isDesktopCli && viewState.skillRoot && viewState.skillsIsStandardRoot === false) {
+    const canSwitchBack = viewState.skillRootSource !== 'env';
+    notices.push('<section class="panel skill-notice"><small>' + esc(t('skills.nonStandardNotice', { root: viewState.skillsStandardRoot || '~/.agents/skills' })) + '</small>' +
+      (canSwitchBack ? '<button class="link" type="button" data-skill-root-standard="1">' + esc(t('skills.switchToStandard')) + '</button>' : '') +
+      '</section>');
+  } else if (isDesktopCli && viewState.skillsCliStatus && !viewState.skillsCliStatus.available) {
+    notices.push('<section class="panel skill-notice"><small>' + esc(t('skills.npxMissingNotice')) + '</small></section>');
+  } else if (isDesktopCli && viewState.skillsLockInfo && !viewState.skillsLockInfo.hasSelectedAgents && viewState.skillsIsStandardRoot) {
+    notices.push('<section class="panel skill-notice is-info"><small>' + esc(t('skills.noSelectedAgentsNotice')) + '</small></section>');
+  }
+  const jobBar = skillJobPanel(viewState.skillsJob);
   const upstreamBar = upstream
     ? '<section class="panel skill-upstream" aria-label="' + esc(t('skills.upstreamAria')) + '">' +
       (upstream.reachable
@@ -1793,13 +1901,17 @@ function skillPage(viewState = state) {
           esc(upstream.baselineAt ? t('skills.upstreamBaseline', { date: upstream.baselineAt.slice(0, 10) }) : t('skills.upstreamNoBaseline')) + '</small>'
         : '<small>' + esc(t('skills.upstreamUnreachable') + (upstream.stale ? t('skills.upstreamStale') : '') + (upstream.error ? t('skills.upstreamErrorDetail', { error: upstream.error }) : '')) + '</small>') +
       '<div class="actions">' +
+      (cliReady && updatable.length
+        ? '<button class="button primary" type="button" data-skill-cli-update-all="1"' + (viewState.skillsJob?.running ? ' disabled' : '') + '>' + esc(t('skills.updateAllAction', { count: updatable.length })) + '</button>'
+        : '') +
       '<button class="link" type="button" data-skills-refresh="1"' + (state.skillLoading ? ' disabled' : '') + '>' + esc(t('skills.refreshUpstream')) + '</button>' +
       (upstream.reachable ? '<button class="link" type="button" data-skills-baseline="1">' + esc(t('skills.recordBaseline')) + '</button>' : '') +
       '</div></section>'
     : '';
+  const noticesHtml = notices.join('') + jobBar;
 
   if (activeTab === 'map') {
-    return header + rootBar + tabBar + upstreamBar + renderCapabilityMap({
+    return header + rootBar + tabBar + noticesHtml + upstreamBar + renderCapabilityMap({
       projects: viewState.projects ?? [],
       skills: viewState.skills ?? [],
       handoffs: viewState.handoffs ?? [],
@@ -1810,7 +1922,7 @@ function skillPage(viewState = state) {
   }
 
   const skills = viewState.skills;
-  if (!skills) return header + rootBar + tabBar + empty(viewState.skillError || t('skills.loading'));
+  if (!skills) return header + rootBar + tabBar + noticesHtml + empty(viewState.skillError || t('skills.loading'));
   const selectedId = viewState.selectedCapabilityId || '';
   const installedSkills = skills.filter(skill => skill.presence === 'installed');
   const missingSkills = skills.filter(skill => skill.presence === 'missing');
@@ -1820,21 +1932,21 @@ function skillPage(viewState = state) {
     const page = pagedSkillSection(viewState, 'installed', installedSkills);
     sections.push('<section class="section"><div class="section-title"><div class="section-heading"><h2>' + esc(t('skills.installedSection')) + '</h2><span class="badge">' +
       installedSkills.length + '</span></div><small>' + esc(t('skills.installedCaption')) + '</small></div>' +
-      '<div class="issue-grid">' + page.slice.map(skill => skillCard(skill, selectedId)).join('') + '</div>' + page.pager + '</section>');
+      '<div class="issue-grid">' + page.slice.map(skill => skillCard(skill, selectedId, viewState)).join('') + '</div>' + page.pager + '</section>');
   }
   if (missingSkills.length) {
     const page = pagedSkillSection(viewState, 'missing', missingSkills);
     sections.push('<section class="section"><div class="section-title"><div class="section-heading"><h2>' + esc(t('skills.missingSection')) + '</h2><span class="badge">' +
       missingSkills.length + '</span></div><small>' + esc(t('skills.missingCaption')) + '</small></div>' +
-      '<div class="issue-grid">' + page.slice.map(skill => skillCard(skill, selectedId)).join('') + '</div>' + page.pager + '</section>');
+      '<div class="issue-grid">' + page.slice.map(skill => skillCard(skill, selectedId, viewState)).join('') + '</div>' + page.pager + '</section>');
   }
   if (extraSkills.length) {
     const page = pagedSkillSection(viewState, 'extra', extraSkills);
     sections.push('<section class="section"><div class="section-title"><div class="section-heading"><h2>' + esc(t('skills.extraSection')) + '</h2><span class="badge">' +
       extraSkills.length + '</span></div><small>' + esc(t('skills.extraCaption')) + '</small></div>' +
-      '<div class="issue-grid">' + page.slice.map(skill => skillCard(skill, selectedId)).join('') + '</div>' + page.pager + '</section>');
+      '<div class="issue-grid">' + page.slice.map(skill => skillCard(skill, selectedId, viewState)).join('') + '</div>' + page.pager + '</section>');
   }
-  return header + rootBar + tabBar + upstreamBar + (sections.join('') || empty(t('skills.empty')));
+  return header + rootBar + tabBar + noticesHtml + upstreamBar + (sections.join('') || empty(t('skills.empty')));
 }
 
 const graphZoomState = new Map();
@@ -3089,10 +3201,110 @@ async function loadDemoProject(button) {
 // goes stale for long in a living page session.
 const SKILLS_AUTO_REFRESH_MS = 5 * 60 * 1000;
 
+function ensureSkillsCliStatus() {
+  if (typeof desktop?.getSkillsCliStatus !== 'function') return;
+  return desktop.getSkillsCliStatus().then(result => {
+    if (!result) return;
+    state.skillsCliStatus = { available: Boolean(result.available), npxPath: result.npxPath ?? null };
+    if (result.activeJob && !state.skillsJob?.running) {
+      state.skillsJob = { ...result.activeJob, expanded: false, stopping: false };
+    }
+    if (route()[0] === 'skills') paint();
+  }).catch(() => {});
+}
+
+function handleSkillsCliEvent(event) {
+  if (!event || !event.type) return;
+  if (event.type === 'start') {
+    state.skillsJob = {
+      jobId: event.jobId,
+      action: event.action,
+      adopt: Boolean(event.adopt),
+      skillIds: Array.isArray(event.skillIds) ? event.skillIds : [],
+      command: event.command || '',
+      running: true,
+      stopping: false,
+      expanded: Boolean(state.skillsJob?.expanded),
+      logs: [],
+      ok: null,
+      cancelled: false,
+      error: null,
+    };
+    if (route()[0] === 'skills') paint();
+    return;
+  }
+  if (event.type === 'log') {
+    if (!state.skillsJob || (event.jobId && state.skillsJob.jobId !== event.jobId)) return;
+    const logs = Array.isArray(state.skillsJob.logs) ? state.skillsJob.logs : [];
+    logs.push({ stream: event.stream || 'stdout', line: event.line ?? '', ts: event.ts ?? Date.now() });
+    if (logs.length > 400) logs.splice(0, logs.length - 400);
+    state.skillsJob.logs = logs;
+    const pre = hasDom ? $('[data-skill-job-log]') : null;
+    if (pre) {
+      pre.textContent = logs.map(entry => entry.line).join('\n');
+      pre.scrollTop = pre.scrollHeight;
+    }
+    return;
+  }
+  if (event.type === 'done') {
+    if (!state.skillsJob || (event.jobId && state.skillsJob.jobId !== event.jobId)) return;
+    state.skillsJob = {
+      ...state.skillsJob,
+      running: false,
+      stopping: false,
+      ok: Boolean(event.ok),
+      cancelled: Boolean(event.cancelled),
+      error: event.error ?? null,
+      expanded: event.ok ? state.skillsJob.expanded : true,
+    };
+    if (route()[0] === 'skills') paint();
+  }
+}
+
+async function runSkillsCliAction({ action, skillIds, adopt = false } = {}) {
+  if (!desktop?.runSkillsCli || state.skillsJob?.running) return;
+  if (!Array.isArray(skillIds) || !skillIds.length) return;
+  const result = await desktop.runSkillsCli({ action, skillIds, adopt });
+  if (!result) return;
+  if (result.ok) {
+    let baselineUpdated = false;
+    try {
+      await mutate('skills/baseline', { ids: skillIds });
+      baselineUpdated = true;
+    } catch {}
+    await ensureSkills({ force: true });
+    toast(t(baselineUpdated ? 'skills.jobSuccessToast' : 'skills.jobSuccessNoBaselineToast', { count: skillIds.length }));
+    return;
+  }
+  if (result.cancelled) {
+    toast(t('skills.jobCancelledToast'));
+    return;
+  }
+  if (!state.skillsJob || state.skillsJob.running) {
+    state.skillsJob = {
+      jobId: result.jobId || null,
+      action,
+      adopt: Boolean(adopt),
+      skillIds,
+      command: result.command || '',
+      running: false,
+      stopping: false,
+      ok: false,
+      cancelled: false,
+      error: result.error || '',
+      expanded: true,
+      logs: state.skillsJob?.logs ?? [],
+    };
+  }
+  toast(t('skills.jobFailedToast', { error: result.error || '' }));
+  if (route()[0] === 'skills') paint();
+}
+
 function ensureSkills({ force = false } = {}) {
   if (force) { state.skills = null; state.skillsUpstream = null; state.skillError = null; }
   const fresh = Boolean(state.skills && state.skillsFetchedAt && Date.now() - state.skillsFetchedAt < SKILLS_AUTO_REFRESH_MS);
   if (!force && (fresh || state.skillLoading || (!state.skills && state.skillError))) return;
+  ensureSkillsCliStatus();
   const hadCatalog = Boolean(state.skills);
   state.skillLoading = true;
   return api(hadCatalog ? '/api/skills?refresh=1' : '/api/skills')
@@ -3101,6 +3313,9 @@ function ensureSkills({ force = false } = {}) {
       state.skillsUpstream = result.upstream ?? null;
       state.skillRoot = result.skillRoot ?? '';
       state.skillRootSource = result.skillRootSource ?? '';
+      state.skillsIsStandardRoot = Boolean(result.isStandardGlobalRoot);
+      state.skillsStandardRoot = result.standardGlobalRoot ?? '';
+      state.skillsLockInfo = result.lockInfo ?? null;
       state.skillsFetchedAt = Date.now();
       state.skillError = null;
     })
@@ -3888,7 +4103,7 @@ const closeNavigationDrawer = hasDom
 
 if (hasDom) {
   document.addEventListener('click',async event => {
-    const target = event.target.closest('[data-accept-ticket],[data-save-human-acceptance],[data-confirm-accept-action],[data-cancel-accept-action],[data-authorize-link],[data-doc],[data-anchor],[data-copy],[data-dismiss],[data-add],[data-demo-project],[data-manage],[data-remove],[data-delete-handoff],[data-handoff-refresh],[data-check],[data-mode],[data-skills-tab],[data-skills-refresh],[data-skills-baseline],[data-skill-root-switch],[data-skill-root-reset],[data-skill-upstream-info],[data-skill-page],[data-capability-filter],[data-capability-node],[data-skill-select],[data-scroll],[data-toggle],[data-actionable-toggle],[data-waiting-toggle],[data-checking-toggle],[data-human-toggle],[data-issue-filter],[data-assessment-toggle],[data-assessment-clear],[data-task-filter],[data-task-note-toggle],[data-glossary-category],[data-glossary-file],[data-knowledge-source],[data-knowledge-type],[data-knowledge-lifecycle],[data-knowledge-retry],[data-doc-tree-expand],[data-doc-tree-retry],[data-search-open],[data-search-index],[data-pick],[data-config-check],[data-dock-back],[data-dock-clear],[data-dock-collapse],[data-dock-expand],[data-dock-open],[data-copy-code]');
+    const target = event.target.closest('[data-accept-ticket],[data-save-human-acceptance],[data-confirm-accept-action],[data-cancel-accept-action],[data-authorize-link],[data-doc],[data-anchor],[data-copy],[data-dismiss],[data-add],[data-demo-project],[data-manage],[data-remove],[data-delete-handoff],[data-handoff-refresh],[data-check],[data-mode],[data-skills-tab],[data-skills-refresh],[data-skills-baseline],[data-skill-root-switch],[data-skill-root-reset],[data-skill-root-standard],[data-skill-cli-run],[data-skill-cli-update-all],[data-skill-cli-cancel],[data-skill-job-toggle],[data-skill-job-dismiss],[data-skill-open-terminal],[data-skill-upstream-info],[data-skill-page],[data-capability-filter],[data-capability-node],[data-skill-select],[data-scroll],[data-toggle],[data-actionable-toggle],[data-waiting-toggle],[data-checking-toggle],[data-human-toggle],[data-issue-filter],[data-assessment-toggle],[data-assessment-clear],[data-task-filter],[data-task-note-toggle],[data-glossary-category],[data-glossary-file],[data-knowledge-source],[data-knowledge-type],[data-knowledge-lifecycle],[data-knowledge-retry],[data-doc-tree-expand],[data-doc-tree-retry],[data-search-open],[data-search-index],[data-pick],[data-config-check],[data-dock-back],[data-dock-clear],[data-dock-collapse],[data-dock-expand],[data-dock-open],[data-copy-code]');
     if (!target) return;
     const data = target.dataset;
     if (data.acceptTicket !== undefined) {
@@ -4183,6 +4398,66 @@ if (hasDom) {
         } finally {
           target.disabled = false;
         }
+      }
+    } else if (data.skillRootStandard) {
+      event.preventDefault();
+      if (!target.disabled && state.skillsStandardRoot) {
+        target.disabled = true;
+        try {
+          await saveSkillRoot(state.skillsStandardRoot);
+          toast(t('skills.folderSwitched'));
+        } catch (error) {
+          toast(t('skills.switchFailed', { error: error.message }));
+        } finally {
+          target.disabled = false;
+        }
+      }
+    } else if (data.skillCliRun) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (target.disabled) return;
+      const skillId = data.skillId || '';
+      const mode = data.skillCliRun;
+      const skill = (state.skills ?? []).find(item => item.id === skillId);
+      if (!skillId || !skill) return;
+      if (mode === 'overwrite') {
+        if (!window.confirm(t('skills.confirmOverwrite', { name: skill.name || skillId }))) return;
+        await runSkillsCliAction({ action: 'update', skillIds: [skillId], adopt: false });
+      } else if (mode === 'adopt') {
+        if (!window.confirm(t('skills.confirmAdopt', { name: skill.name || skillId }))) return;
+        await runSkillsCliAction({ action: 'update', skillIds: [skillId], adopt: true });
+      } else if (mode === 'install') {
+        await runSkillsCliAction({ action: 'install', skillIds: [skillId], adopt: false });
+      } else if (mode === 'update') {
+        await runSkillsCliAction({ action: 'update', skillIds: [skillId], adopt: false });
+      }
+    } else if (data.skillCliUpdateAll) {
+      event.preventDefault();
+      if (target.disabled) return;
+      const ids = updatableManagedSkills(state.skills).map(item => item.id);
+      if (!ids.length) return;
+      await runSkillsCliAction({ action: 'update', skillIds: ids, adopt: false });
+    } else if (data.skillCliCancel) {
+      event.preventDefault();
+      if (target.disabled || !desktop?.cancelSkillsCli || !state.skillsJob?.running) return;
+      state.skillsJob.stopping = true;
+      paint();
+      await desktop.cancelSkillsCli(state.skillsJob.jobId);
+    } else if (data.skillJobToggle) {
+      event.preventDefault();
+      if (!state.skillsJob) return;
+      state.skillsJob.expanded = !state.skillsJob.expanded;
+      paint();
+    } else if (data.skillJobDismiss) {
+      event.preventDefault();
+      if (state.skillsJob?.running) return;
+      state.skillsJob = null;
+      paint();
+    } else if (data.skillOpenTerminal) {
+      event.preventDefault();
+      if (desktop?.openTerminal && state.skillRoot) {
+        const result = await desktop.openTerminal(state.skillRoot);
+        if (result && !result.ok) toast(result.error || t('common.temporarilyUnavailable'));
       }
     } else if (data.skillUpstreamInfo) {
       event.preventDefault();
@@ -4969,6 +5244,9 @@ if (hasDom) {
   if (typeof desktop?.onProjectsChanged === 'function') {
     desktop.onProjectsChanged(() => refresher.trigger());
   }
+  if (typeof desktop?.onSkillsCliEvent === 'function') {
+    desktop.onSkillsCliEvent(event => handleSkillsCliEvent(event));
+  }
   window.setInterval(() => refresher.trigger(), 5000);
   window.addEventListener('focus',() => refresher.trigger());
   document.addEventListener('visibilitychange',() => { if (document.visibilityState === 'visible') refresher.trigger(); });
@@ -5061,6 +5339,8 @@ export {
   route,
   shouldRepaintOnHashChange,
   skillPage,
+  skillInstallCommand,
+  skillUpdateCommand,
   sliceAttention,
   specSummaryMarkup,
   taskProgressView,

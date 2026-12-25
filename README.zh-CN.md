@@ -14,7 +14,7 @@
 
 > 面向 [mattpocock/skills](https://github.com/mattpocock/skills)（Matt Pocock 的 *Skills for Real Engineers*）打造的本地配套工作台（社区非官方项目）。
 
-跨项目开发工作台：浏览本机已登记项目的规格、实施票、依赖图、探索地图、关键决策、通用语言表、交接文档、任务进度和技能信息，并在桌面版登记人工验收结果。产品演进路线见 [roadmap.md](roadmap.md)，工程与贡献约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+跨项目开发工作台：浏览本机已登记项目的规格、实施票、依赖图、探索地图、关键决策、通用语言表、交接文档、任务进度和技能信息，并在桌面版登记人工验收结果。安装、升级、数据目录与源码部署的完整说明见 [安装与部署指南](docs/deployment.zh-CN.md)（英文见 [Deployment Guide](docs/deployment.md)）；产品演进路线见 [roadmap.md](roadmap.md)，工程与贡献约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 界面预览
 
@@ -32,8 +32,8 @@
 
 | 平台 | 安装包 | 说明 |
 |---|---|---|
-| Windows (x64) | `MattDeck Setup <版本>.exe`（NSIS 安装程序）与 `.zip` 免安装包 | 免安装包解压后直接运行其中的 `MattDeck.exe` |
-| macOS (x64 / arm64) | `.dmg` 安装镜像与 `.zip` 压缩包 | 分别提供 Intel（`x64`）与 Apple Silicon（`arm64`）构建 |
+| Windows (x64) | `MattDeck.Setup.<版本>.exe`（NSIS 安装程序）与 `MattDeck-<版本>-win.zip` 免安装包 | 免安装包解压后直接运行其中的 `MattDeck.exe` |
+| macOS (x64 / arm64) | `.dmg` 安装镜像与 `.zip` 压缩包（区分 `arm64` 与 Intel 版） | 分别提供 Intel（`x64`）与 Apple Silicon（`arm64`）构建，详见部署指南 |
 | Linux (x64) | `.AppImage` 免安装可执行文件与 `.deb` 安装包 | AppImage 赋予可执行权限后直接运行 |
 
 ### 首次打开提示（未签名构建）
@@ -57,22 +57,12 @@
 构建与开发：
 
 ```bash
-npm install
+npm ci
 npm run desktop       # 开发模式启动桌面窗口，public/ 改动会自动刷新窗口
 npm run dist          # 为当前平台生成安装包到 release/（Windows NSIS + zip、macOS dmg + zip、Linux AppImage + deb；默认不含本机种子配置）
-npm run update:local  # 日常开发收尾：检查 + 测试 + 打包 + 检测运行中实例并提示安装替换
-npm run update:auto   # 检查 + 测试 + 打包 + 自动关闭旧实例并拉起安装程序
 ```
 
-本机更新辅助参数：
-- 确认框由资源管理器单独拉起，命令在弹框后立即返回，不等待选择，选择结果也不回传；上一个确认框还没被处理时不重复弹出。由 Agent 代跑时，命令返回即视为本步完成，安装由维护者在桌面自行确认。
-- `npm run update:local -- --skip-build`：跳过重复构建，直接使用 `release/` 中最新安装包弹出安装替换提示
-- `npm run update:local -- --auto-close`：检测到旧实例驻留时自动关闭并直接拉起安装程序
-- `npm run update:local -- --open-dir`：检查、测试、打包后只在资源管理器中定位安装包，不弹确认框，也不处理运行中的实例；适合无人值守
-- `npm run update:local -- --wait-prompt`：命令等到确认框处理完才返回，用于想在当时看到结果的交互终端
-- `npm run update:auto` 等价于 `update:local --auto-close`，会强制关闭正在运行的实例；已登记项目与窗口配置不变，但未提交的编辑表单内容会丢失。安装程序向导仍需人工确认。
-- 开发期热更新只覆盖 `public/` 渲染资源；`desktop/` 主进程、`routes.mjs`、`catalog.mjs` 等主进程依赖改动仍需重启 `npm run desktop`。
-- 覆盖安装过程不会改动 `%APPDATA%\matt-deck\deck.json` 与 `window-state.json`，本机已登记项目与窗口记忆会完整保留。
+覆盖安装新版安装包不会改动本地数据目录中的 `deck.json` 与 `window-state.json`，已登记项目与窗口记忆完整保留。完整安装、升级、数据目录与环境变量说明见 [安装与部署指南](docs/deployment.zh-CN.md)。开发期热更新只覆盖 `public/` 渲染资源；`desktop/` 主进程、`routes.mjs`、`catalog.mjs` 等主进程依赖改动仍需重启 `npm run desktop`。
 
 国内网络首次安装 Electron 或打包工具时，可设置镜像后再执行安装或打包：
 
@@ -86,7 +76,7 @@ ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-
 ```bash
 git clone https://github.com/lujian101/matt-deck.git
 cd matt-deck
-npm install
+npm ci
 npm start          # 监听 http://127.0.0.1:4317（仅回环）
 npm run check      # 语法检查
 npm test           # Node 内置 node --test

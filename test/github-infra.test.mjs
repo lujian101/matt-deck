@@ -1,11 +1,12 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import yaml from 'js-yaml';
-import { exportPublic } from '../scripts/export-public.mjs';
+import { exportPublic, sourceRelFor } from '../scripts/export-public.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const readRepoFile = rel => fs.readFileSync(path.join(REPO_ROOT, ...rel.split('/')), 'utf8').replace(/\r\n?/g, '\n');
@@ -128,12 +129,16 @@ const ZH_SCREENSHOTS = [
   'docs/screenshots/capability-map-zh.png',
 ];
 const ALL_SCREENSHOTS = [...EN_SCREENSHOTS, ...ZH_SCREENSHOTS];
+const EXPORT_PREVIEW_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'matt-deck-infra-export-'));
+after(() => fs.rmSync(EXPORT_PREVIEW_DIR, { recursive: true, force: true }));
 const PUBLIC_EXPORTED_FILES = new Set(
-  exportPublic({ outDir: path.join(os.tmpdir(), 'matt-deck-readme-dry-run-unused'), dryRun: true }).files,
+  exportPublic({ sourceRoot: REPO_ROOT, outDir: EXPORT_PREVIEW_DIR }).files,
 );
+/** Read a file from the actual exported tree (so mapped AGENTS.md never reads private root AGENTS.md). */
+const readExportedFile = rel => fs.readFileSync(path.join(EXPORT_PREVIEW_DIR, ...rel.split('/')), 'utf8').replace(/\r\n?/g, '\n');
 
-function localMarkdownTargets(rel) {
-  const doc = readRepoFile(rel);
+function localMarkdownTargets(rel, readFile = readRepoFile) {
+  const doc = readFile(rel);
   const rawTargets = [...doc.matchAll(/!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)].map(match => match[1]);
   const local = [];
   for (const rawTarget of rawTargets) {
@@ -215,7 +220,7 @@ test('every local Markdown link in all exported docs resolves inside the public 
   const markdown = [...exported].filter(rel => rel.endsWith('.md')).sort();
   assert.ok(markdown.length >= 5, `exported Markdown files are checked (${markdown.length})`);
   for (const rel of markdown) {
-    for (const { rawTarget, resolved } of localMarkdownTargets(rel).local) {
+    for (const { rawTarget, resolved } of localMarkdownTargets(rel, readExportedFile).local) {
       assert.ok(exported.has(resolved), `${rel} local target "${rawTarget}" resolves to exported public file ${resolved}`);
     }
   }
@@ -223,16 +228,119 @@ test('every local Markdown link in all exported docs resolves inside the public 
 
 test('exported public files contain no machine-local maintainer paths or private project names', () => {
   const privateMarkers = [
-    'D:/LocalDev', 'C:/Users/lujian', 'E:/first-blood', 'matt-deck-shot',
+    'D:/LocalDev', 'D:\\LocalDev', 'C:/Users/lujian', 'C:\\Users\\lujian',
+    'E:/first-blood', 'E:\\first-blood', 'matt-deck-shot', 'matt-deck-public-test',
     'ArcReactor', 'minion-box', 'MinionBox', 'my-hud',
   ].map(marker => marker.toLowerCase());
   for (const rel of PUBLIC_EXPORTED_FILES) {
     // This guard's own marker list is the one deliberate mention in the public tree.
     if (rel === 'test/github-infra.test.mjs') continue;
     if (!/\.(?:md|mjs|js|cjs|json|ya?ml|txt|bat|html|css|svg)$/i.test(rel)) continue;
-    const text = readRepoFile(rel).toLowerCase();
+    const text = readExportedFile(rel).toLowerCase();
     for (const marker of privateMarkers) {
       assert.equal(text.includes(marker), false, `${rel} contains private marker "${marker}"`);
     }
   }
+});
+
+test('exported public root AGENTS.md comes from ruler-compiled public guide, never private root AGENTS.md, and stays lean', () => {
+  const exported = PUBLIC_EXPORTED_FILES;
+  assert.ok(exported.has('AGENTS.md'), 'public root AGENTS.md is in export manifest');
+  assert.equal(exported.has('.agents-ruler/build/AGENTS.md'), false, '.agents-ruler staging path is never exported');
+
+  const exportedAgents = readExportedFile('AGENTS.md');
+  const expectedSourceAbs = path.join(REPO_ROOT, ...sourceRelFor('AGENTS.md', REPO_ROOT).split('/'));
+  const expectedSourceText = fs.readFileSync(expectedSourceAbs, 'utf8').replace(/\r\n?/g, '\n');
+  assert.equal(exportedAgents, expectedSourceText, 'exported AGENTS.md matches its public ruler-compiled source');
+  if (sourceRelFor('AGENTS.md', REPO_ROOT) !== 'AGENTS.md') {
+    assert.notEqual(exportedAgents, readRepoFile('AGENTS.md'), 'private maintainer root AGENTS.md is never exported');
+  }
+
+  assert.ok(exportedAgents.split('\n').length <= 120, 'public AGENTS.md stays concise (<= 120 lines)');
+  assert.ok(Buffer.byteLength(exportedAgents, 'utf8') <= 12 * 1024, 'public AGENTS.md stays under 12 KB');
+  assert.match(exportedAgents, /^<!-- ruler-fingerprint: [0-9a-f]{8} \|/, 'public AGENTS.md carries ruler compilation fingerprint');
+
+  for (const keyword of [
+    'npm ci', 'npm run check', 'npm test', 'npm start', 'npm run desktop', 'npm run dist',
+    'scripts.check', 'routes.mjs', 'assets', 'electron-builder.yml', 'files', 'dependencies',
+    'public/icons.mjs', 'desktop/actions.mjs', 'desktop/preload.cjs',
+    "script-src 'self'", "style-src 'self'", 'CONTRIBUTING.md', 'docs/deployment.md',
+  ]) {
+    assert.ok(exportedAgents.includes(keyword), `public AGENTS.md mentions ${keyword}`);
+  }
+  for (const forbidden of ['修改规范须知', 'Maintainer workspace addendum', 'update:local', 'update:auto']) {
+    assert.equal(exportedAgents.includes(forbidden), false, `public AGENTS.md must not contain private workflow marker ${forbidden}`);
+  }
+});
+
+test('public ruler-compiled AGENTS.md build output is fresh from sources-public fragments (never hand-edited or stale)', t => {
+  const sourcesDir = path.join(REPO_ROOT, '.agents-ruler', 'sources-public');
+  const compiledPath = path.join(REPO_ROOT, '.agents-ruler', 'build', 'AGENTS.md');
+  if (!fs.existsSync(sourcesDir) || !fs.existsSync(compiledPath)) {
+    t.skip('public ruler fragment sources exist only in the maintainer workspace');
+    return;
+  }
+
+  // Mirror agents_ruler versioning.py source_fingerprint: sorted *.md relative posix paths + NUL + bytes + NUL.
+  const rels = [];
+  const walk = dir => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name.endsWith('.md')) {
+        rels.push(path.relative(sourcesDir, full).replace(/\\/g, '/'));
+      }
+    }
+  };
+  walk(sourcesDir);
+  rels.sort();
+  assert.ok(rels.length >= 2, `public fragments exist (${rels.join(', ')})`);
+
+  const hash = createHash('sha256');
+  for (const rel of rels) {
+    hash.update(Buffer.from(rel, 'utf8'));
+    hash.update(Buffer.from([0]));
+    hash.update(fs.readFileSync(path.join(sourcesDir, ...rel.split('/'))));
+    hash.update(Buffer.from([0]));
+  }
+  const expectedFp = hash.digest('hex').slice(0, 8);
+
+  const compiledText = fs.readFileSync(compiledPath, 'utf8');
+  const fpMatch = compiledText.match(/^<!-- ruler-fingerprint: ([0-9a-f]{8}) \|/);
+  assert.ok(fpMatch, 'compiled public AGENTS.md has ruler-fingerprint header');
+  assert.equal(
+    fpMatch[1],
+    expectedFp,
+    'compiled public AGENTS.md fingerprint matches sources-public; run ruler.bat apply --yes after editing public fragments',
+  );
+  // Exported root AGENTS.md must be byte-identical to this fresh ruler compilation output.
+  const previewAgents = fs.readFileSync(path.join(EXPORT_PREVIEW_DIR, 'AGENTS.md'), 'utf8');
+  assert.equal(previewAgents, compiledText, 'exported AGENTS.md is byte-identical to compiled public build output');
+});
+
+test('bilingual public deployment guides cover prebuilt install and source deployment without maintainer-local details', () => {
+  const en = readExportedFile('docs/deployment.md');
+  const zh = readExportedFile('docs/deployment.zh-CN.md');
+  assert.ok(PUBLIC_EXPORTED_FILES.has('docs/deployment.md'), 'deployment.md is exported');
+  assert.ok(PUBLIC_EXPORTED_FILES.has('docs/deployment.zh-CN.md'), 'deployment.zh-CN.md is exported');
+
+  assert.ok(en.includes('](deployment.zh-CN.md)'), 'English deployment guide links to Chinese version');
+  assert.ok(zh.includes('](deployment.md)'), 'Chinese deployment guide links to English version');
+
+  for (const [label, doc] of [['en', en], ['zh-CN', zh]]) {
+    for (const keyword of [
+      'npm ci', 'npm start', 'npm run desktop', 'npm run dist',
+      'MATT_DECK_PORT', '4317', '127.0.0.1', 'MATT_DECK_DATA_DIR', 'MATT_DECK_DEFAULT_PROJECTS', 'MATT_DECK_INCLUDE_SEED',
+      'SmartScreen', 'Gatekeeper', 'AppImage', '.deb', '.dmg',
+      'MattDeck.Setup.', 'matt-deck_', 'Application Support/matt-deck',
+    ]) {
+      assert.ok(doc.includes(keyword), `${label} deployment guide includes ${keyword}`);
+    }
+    assert.ok(doc.includes('%APPDATA%\\matt-deck') || doc.includes('%APPDATA%/matt-deck'), `${label} deployment guide states Windows data dir`);
+    assert.doesNotMatch(doc, /update:local|update:auto/, `${label} deployment guide omits maintainer-local update scripts`);
+  }
+
+  const contributing = readRepoFile('CONTRIBUTING.md');
+  assert.ok(contributing.includes('release.yml') && contributing.includes('Draft Release'), 'CONTRIBUTING.md documents Draft Release workflow');
+  assert.ok(contributing.includes('sources-public') && contributing.includes('AGENTS.md'), 'CONTRIBUTING.md documents ruler-compiled public AGENTS.md source');
 });

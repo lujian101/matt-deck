@@ -16,6 +16,15 @@ contextBridge.exposeInMainWorld('matt', {
   revealFile: targetPath => ipcRenderer.invoke('matt:reveal-file', targetPath),
   openFile: targetPath => ipcRenderer.invoke('matt:open-file', targetPath),
   openTerminal: targetPath => ipcRenderer.invoke('matt:open-terminal', targetPath),
+  getSkillsCliStatus: () => ipcRenderer.invoke('matt:skills-cli-status'),
+  runSkillsCli: input => ipcRenderer.invoke('matt:skills-cli-run', input),
+  cancelSkillsCli: jobId => ipcRenderer.invoke('matt:skills-cli-cancel', jobId),
+  onSkillsCliEvent: listener => {
+    if (typeof listener !== 'function') return () => {};
+    const wrapped = (_event, payload) => listener(payload);
+    ipcRenderer.on('matt:skills-cli-event', wrapped);
+    return () => ipcRenderer.removeListener('matt:skills-cli-event', wrapped);
+  },
   buildInfo: () => ipcRenderer.invoke('matt:build-info'),
   getLocale: () => ipcRenderer.invoke('matt:get-locale'),
   setLocale: locale => ipcRenderer.invoke('matt:set-locale', locale),

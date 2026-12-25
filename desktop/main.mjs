@@ -8,6 +8,7 @@ import { createRouter, readConfig } from '../routes.mjs';
 import { resolveSkillRoot } from '../skills.mjs';
 import { getLocale, normalizeLocale, resolveLocale, setLocale, t } from '../public/i18n.mjs';
 import { createDesktopActions } from './actions.mjs';
+import { createSkillsCliManager } from './skills-cli.mjs';
 import { buildRelaunchArgs, DEBUG_PORT, isDebugActive } from './debug.mjs';
 import { createProtocolHandler, isInternalUrl } from './protocol.mjs';
 import { buildAppMenuTemplate, buildTrayMenuTemplate, buildTrayTooltip, loginItemLaunchArgs, resolveCloseBehavior, resolveTrayIconPath, shouldStartHidden } from './tray.mjs';
@@ -50,6 +51,7 @@ let win = null;
 let tray = null;
 let route = null;
 let projectsWatcher = null;
+let skillsCli = null;
 let stateFile = null;
 let settingsFile = null;
 let desktopSettings = { debugMode: false };
@@ -113,11 +115,31 @@ async function start() {
   });
   app.on('will-quit', () => {
     try { projectsWatcher?.close(); } catch {}
+    try { skillsCli?.dispose(); } catch {}
   });
   const desktopActions = createDesktopActions({
     readConfigImpl: () => readConfig({ configPath, appRoot, defaultProjectsEnv: '[]' }),
     shellImpl: shell,
     getSkillRoot: config => resolveSkillRoot({ configuredSkillRoot: config?.skillRoot ?? '' }).root,
+    getLocale: () => getLocale(),
+  });
+  skillsCli = createSkillsCliManager({
+    getSkillRoot: async () => {
+      const config = await readConfig({ configPath, appRoot, defaultProjectsEnv: '[]' });
+      return resolveSkillRoot({ configuredSkillRoot: config?.skillRoot ?? '' }).root;
+    },
+    getAllowedSkillIds: async () => {
+      const res = await route({ method: 'GET', pathname: '/api/skills', acceptLanguage: getLocale() });
+      if (res.status !== 200) return null;
+      const payload = JSON.parse(res.body);
+      const ids = (payload.skills ?? [])
+        .filter(item => item && item.presence !== 'extra' && typeof item.id === 'string')
+        .map(item => item.id);
+      return ids.length ? new Set(ids) : null;
+    },
+    onEvent: payload => {
+      if (win && !win.isDestroyed()) win.webContents.send('matt:skills-cli-event', payload);
+    },
     getLocale: () => getLocale(),
   });
   registerIpc(desktopActions);
@@ -419,6 +441,27 @@ function registerIpc(desktopActions) {
   ipcMain.handle('matt:open-terminal', async (event, targetPath) => {
     if (!isTrustedSender(event)) return { ok: false, error: t('desktop.error.unauthorized') };
     return desktopActions.openTerminal(targetPath);
+  });
+  ipcMain.handle('matt:skills-cli-status', async event => {
+    const frame = event.senderFrame;
+    if (!isTrustedSender(event) || frame !== event.sender.mainFrame || !isInternalUrl(frame?.url)) {
+      return { ok: false, available: false, running: false, error: t('desktop.error.unauthorized') };
+    }
+    return skillsCli ? { ok: true, ...skillsCli.probeEnvironment() } : { ok: false, available: false, running: false };
+  });
+  ipcMain.handle('matt:skills-cli-run', async (event, input) => {
+    const frame = event.senderFrame;
+    if (!isTrustedSender(event) || frame !== event.sender.mainFrame || !isInternalUrl(frame?.url)) {
+      return { ok: false, code: 'unauthorized', error: t('desktop.error.unauthorized') };
+    }
+    return skillsCli ? skillsCli.run(input) : { ok: false, code: 'unavailable', error: t('desktop.skillsCli.npxMissing') };
+  });
+  ipcMain.handle('matt:skills-cli-cancel', async (event, jobId) => {
+    const frame = event.senderFrame;
+    if (!isTrustedSender(event) || frame !== event.sender.mainFrame || !isInternalUrl(frame?.url)) {
+      return { ok: false, code: 'unauthorized', error: t('desktop.error.unauthorized') };
+    }
+    return skillsCli ? skillsCli.cancel(jobId) : { ok: false, code: 'no-active-job' };
   });
 }
 

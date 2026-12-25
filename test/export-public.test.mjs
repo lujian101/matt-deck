@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { exportPublic } from '../scripts/export-public.mjs';
+import { exportPublic, sourceRelFor } from '../scripts/export-public.mjs';
 
 const ROOT_PUBLIC_FILES = [
   '.gitattributes',
@@ -48,6 +48,10 @@ function makeSourceFixture(t) {
 
   const expected = new Set(ROOT_PUBLIC_FILES);
   for (const file of ROOT_PUBLIC_FILES) writeFixtureFile(sourceRoot, file);
+  // Public root AGENTS.md comes from ruler-compiled build output, never from a literal AGENTS.md source file.
+  writeFixtureFile(sourceRoot, '.agents-ruler/build/AGENTS.md', 'PUBLIC COMPILED AGENT GUIDE\n');
+  writeFixtureFile(sourceRoot, 'AGENTS.md', 'PRIVATE root AGENTS.md\n');
+  expected.add('AGENTS.md');
 
   const nestedPublic = [
     '.github/workflows/ci.yml',
@@ -85,7 +89,6 @@ function makeSourceFixture(t) {
     '.codex/config.toml',
     '.opencode/config.json',
     '.zcode/config.json',
-    'AGENTS.md',
     'AGENTS.md.bak',
     'CLAUDE.md',
     'CLAUDE.md.bak',
@@ -179,8 +182,28 @@ test('exportPublic copies only whitelisted public files, excludes private direct
   assert.equal(fs.existsSync(path.join(outDir, 'build')), true, 'explicit build icon files are exported');
   assert.equal(fs.existsSync(path.join(outDir, 'build', 'seed-deck.json')), false, 'local seed is not exported');
   assert.equal(fs.existsSync(path.join(outDir, 'public', 'linked-secret')), false, 'symlinked directory is not followed');
+  assert.equal(
+    fs.readFileSync(path.join(outDir, 'AGENTS.md'), 'utf8'),
+    'PUBLIC COMPILED AGENT GUIDE\n',
+    'exported root AGENTS.md is the ruler-compiled public guide, never the private root AGENTS.md decoy',
+  );
+  assert.equal(fs.existsSync(path.join(outDir, '.agents-ruler')), false, '.agents-ruler directory (including build output) is never exported as a directory');
+  assert.equal(fs.existsSync(path.join(outDir, 'docs', 'AGENTS.md')), false, 'nested docs/AGENTS.md decoy stays excluded');
 
   assert.deepEqual(snapshotTree(sourceRoot), before, 'source repository content is unchanged');
+});
+
+test('re-exporting an already-exported public checkout without ruler build dir re-exports root AGENTS.md unchanged (idempotent)', t => {
+  const { sourceRoot, outDir } = makeSourceFixture(t);
+  // Simulate a public checkout: remove ruler workspace entirely, leave exported root AGENTS.md as public guide.
+  fs.rmSync(path.join(sourceRoot, '.agents-ruler'), { recursive: true, force: true });
+  writeFixtureFile(sourceRoot, 'AGENTS.md', '# Public Root Guide Already Exported\n');
+
+  assert.equal(sourceRelFor('AGENTS.md', sourceRoot), 'AGENTS.md');
+  const summary = exportPublic({ sourceRoot, outDir });
+  assert.ok(summary.files.includes('AGENTS.md'));
+  assert.equal(fs.readFileSync(path.join(outDir, 'AGENTS.md'), 'utf8'), '# Public Root Guide Already Exported\n');
+  assert.equal(fs.existsSync(path.join(outDir, '.agents-ruler')), false);
 });
 
 test('dry-run returns the full manifest without creating or touching the target directory', t => {
@@ -324,7 +347,7 @@ test('real repository export contains every check/build/import target and no pri
   assert.equal(fs.existsSync(path.join(outDir, '.git')), false, 'export never copies .git');
   assert.deepEqual(fs.readdirSync(REPO_ROOT).sort(), rootEntriesBefore, 'export creates no entries in source repository root');
   for (const rel of summary.files) {
-    const srcBuf = fs.readFileSync(path.join(REPO_ROOT, ...rel.split('/')));
+    const srcBuf = fs.readFileSync(path.join(REPO_ROOT, ...sourceRelFor(rel, REPO_ROOT).split('/')));
     const outBuf = fs.readFileSync(path.join(outDir, ...rel.split('/')));
     assert.ok(srcBuf.equals(outBuf), `exported bytes match source for ${rel} (source read-only)`);
   }
@@ -341,7 +364,9 @@ test('real repository export contains every check/build/import target and no pri
   }
   assert.ok(exported.has('scripts/export-public.mjs'), 'export script itself is in check and exported');
 
+  // public infrastructure files must all be exported verbatim
   for (const required of [
+    'AGENTS.md',
     'CONTRIBUTING.md',
     'LICENSE',
     'README.md',
@@ -350,6 +375,9 @@ test('real repository export contains every check/build/import target and no pri
     'roadmap.md',
     '.gitattributes',
     '.gitignore',
+    'docs/deployment.md',
+    'docs/deployment.zh-CN.md',
+    'scripts/sync-public.mjs',
     '.github/workflows/ci.yml',
     '.github/ISSUE_TEMPLATE/bug_report.yml',
     '.github/ISSUE_TEMPLATE/feature_request.yml',
@@ -397,8 +425,18 @@ test('real repository export contains every check/build/import target and no pri
       false,
       `no private/agent directory in exported path: ${rel}`,
     );
-    assert.doesNotMatch(rel, /(^|\/)AGENTS\.md$|(^|\/)CLAUDE\.md$|(^|\/)deck\.local\.json|\.bak$/i, `no private config or backup: ${rel}`);
+    assert.doesNotMatch(rel, /(^|\/)CLAUDE\.md$|(^|\/)deck\.local\.json|\.bak$/i, `no private config or backup: ${rel}`);
+    if (rel !== 'AGENTS.md') {
+      assert.doesNotMatch(rel, /(^|\/)AGENTS\.md$/i, `only canonical root AGENTS.md may be exported: ${rel}`);
+    }
   }
+  assert.equal(fs.existsSync(path.join(outDir, 'AGENTS.md')), true, 'public root AGENTS.md exists on disk');
+  assert.equal(fs.existsSync(path.join(outDir, '.agents-ruler')), false, '.agents-ruler is excluded from exported tree');
+  assert.doesNotMatch(
+    fs.readFileSync(path.join(outDir, 'AGENTS.md'), 'utf8'),
+    /修改规范须知|localdev/i,
+    'exported AGENTS.md is public guide content, not maintainer private rules',
+  );
   assert.equal(fs.existsSync(path.join(outDir, 'build', 'seed-deck.json')), false);
   assert.equal(fs.existsSync(path.join(outDir, 'build', 'build-info.json')), false);
   assert.ok(fs.existsSync(path.join(outDir, 'build', 'icon.png')));

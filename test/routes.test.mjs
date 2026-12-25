@@ -1000,6 +1000,78 @@ describe('skills maintenance API', () => {
     const stale = await refreshed.route({ method: 'GET', pathname: '/api/skills' });
     assert.equal(JSON.parse(stale.body).skills.find(s => s.id === 'triage').state, 'update-available');
   });
+
+  it('reports standard root metadata and lockInfo, and merges baseline by ids without clobbering other skills', async () => {
+    const root = await makeTempDir();
+    const homeDir = path.join(root, 'home');
+    const skills = path.join(homeDir, '.agents', 'skills');
+    await fs.mkdir(path.join(skills, 'triage'), { recursive: true });
+    await fs.mkdir(path.join(skills, 'research'), { recursive: true });
+    const triageOriginal = '---\nname: triage\ndescription: Triage original.\n---\n';
+    const researchOriginal = '---\nname: research\ndescription: Research original.\n---\n';
+    await fs.writeFile(path.join(skills, 'triage', 'SKILL.md'), triageOriginal, 'utf8');
+    await fs.writeFile(path.join(skills, 'research', 'SKILL.md'), researchOriginal, 'utf8');
+    await fs.writeFile(path.join(homeDir, '.agents', '.skill-lock.json'), JSON.stringify({
+      version: 3,
+      skills: { triage: { source: 'mattpocock/skills' } },
+      lastSelectedAgents: ['codex'],
+    }), 'utf8');
+
+    const configPath = path.join(root, 'deck.json');
+    await fs.writeFile(configPath, JSON.stringify({ projects: [], handoffs: [] }), 'utf8');
+    const { gitBlobSha } = await import('../skills-upstream.mjs');
+    const state = {
+      triageSha: gitBlobSha(triageOriginal),
+      researchSha: gitBlobSha(researchOriginal),
+      commit: 'commit-1',
+    };
+    const upstreamClient = async () => ({
+      ok: true,
+      commit: state.commit,
+      committedAt: '2026-12-25T00:00:00Z',
+      fetchedAt: '2026-12-25T00:00:00Z',
+      skills: [
+        { id: 'triage', skillPath: 'engineering/triage', sha: state.triageSha },
+        { id: 'research', skillPath: 'engineering/research', sha: state.researchSha },
+      ],
+    });
+    const route = createRouter({ configPath, appRoot: root, homeDir, envSkillRoot: '', defaultProjectsEnv: '', assetRoot: publicRoot, handoffDir: root, upstreamClient });
+
+    const initial = JSON.parse((await route({ method: 'GET', pathname: '/api/skills' })).body);
+    assert.equal(initial.isStandardGlobalRoot, true);
+    assert.equal(initial.standardGlobalRoot, skills);
+    assert.deepEqual(initial.lockInfo, { exists: true, hasSelectedAgents: true, selectedAgentCount: 1 });
+    assert.equal(initial.skills.find(s => s.id === 'triage').managedBy, 'skills-cli');
+    assert.equal(initial.skills.find(s => s.id === 'research').managedBy, 'untracked');
+
+    // Full baseline records both installed skills.
+    await route({ method: 'POST', pathname: '/api/skills/baseline' });
+    const savedFull = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    const originalResearchBaseline = savedFull.skillBaseline.skills.research;
+
+    // Modify research locally and simulate updating only triage.
+    await fs.writeFile(path.join(skills, 'research', 'SKILL.md'), '---\nname: research\ndescription: Local edit.\n---\n', 'utf8');
+    const triageUpdated = '---\nname: triage\ndescription: Triage updated.\n---\n';
+    await fs.writeFile(path.join(skills, 'triage', 'SKILL.md'), triageUpdated, 'utf8');
+    state.triageSha = gitBlobSha(triageUpdated);
+    state.commit = 'commit-2';
+
+    const scoped = await route({
+      method: 'POST',
+      pathname: '/api/skills/baseline',
+      contentType: 'application/json',
+      rawBody: JSON.stringify({ ids: ['triage'] }),
+    });
+    assert.equal(scoped.status, 200);
+    const savedScoped = JSON.parse(await fs.readFile(configPath, 'utf8'));
+    assert.equal(savedScoped.skillBaseline.skills.triage, gitBlobSha(triageUpdated));
+    assert.equal(savedScoped.skillBaseline.skills.research, originalResearchBaseline);
+    assert.equal(savedScoped.skillBaseline.commit, 'commit-2');
+
+    const after = JSON.parse((await route({ method: 'GET', pathname: '/api/skills' })).body);
+    assert.equal(after.skills.find(s => s.id === 'triage').state, 'current');
+    assert.equal(after.skills.find(s => s.id === 'research').state, 'local-modified');
+  });
 });
 
 describe('skill root resolution and settings API', () => {
