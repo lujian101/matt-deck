@@ -501,3 +501,41 @@ test('index.html ships the Ctrl K badge statically under strict CSP and app.js s
   assert.ok(chrome.includes("t('topbar.searchTitleMac')"), 'the macOS tooltip must name ⌘K');
   for (const locale of ['zh-CN', 'en']) assert.notEqual(t('topbar.searchTitleMac', undefined, locale), 'topbar.searchTitleMac');
 });
+
+test('buildSearchIndex indexes .out-of-scope entries under decisions routing with localized amber badge', () => {
+  setLocale('zh-CN');
+  const index = buildSearchIndex([
+    {
+      id: 'proj-oos',
+      name: '示例工程',
+      root: 'D:/Demo',
+      adrs: [],
+      outOfScope: [{ name: '团队异步信箱协议硬编码', path: '.out-of-scope/team-inbox.md', mtime: 5000 }],
+      other: [],
+      features: [],
+    },
+  ]);
+  const hits = searchCatalog(index, '超出范围');
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].kind, 'adr');
+  assert.equal(hits[0].docPath, '.out-of-scope/team-inbox.md');
+  assert.equal(hits[0].badge, '超出范围');
+  assert.equal(hits[0].badgeTone, 'amber');
+
+  setLocale('en');
+  const enIndex = buildSearchIndex([
+    {
+      id: 'proj-oos',
+      name: 'Demo',
+      root: 'D:/Demo',
+      adrs: [],
+      outOfScope: [{ name: 'Hardcoded mailbox protocol', path: '.out-of-scope/team-inbox.md', mtime: 5000 }],
+      other: [],
+      features: [],
+    },
+  ]);
+  const enHits = searchCatalog(enIndex, 'out-of-scope');
+  assert.equal(enHits.length, 1);
+  assert.equal(enHits[0].badge, 'Out of scope');
+  setLocale('zh-CN');
+});

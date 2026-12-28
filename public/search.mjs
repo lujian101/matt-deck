@@ -98,6 +98,26 @@ export function buildSearchIndex(projects = [], statuses = DEFAULT_STATUSES) {
       });
     }
 
+    for (const entry of project.outOfScope ?? []) {
+      if (!entry?.path || seenDocs.has(entry.path)) continue;
+      seenDocs.add(entry.path);
+      entries.push({
+        id: `out-of-scope:${project.id}:${entry.path}`,
+        kind: 'adr',
+        typeLabel: SEARCH_KIND_META.adr.label,
+        title: entry.name || entry.path,
+        subtitle: `${projectName} · ${entry.path}`,
+        badge: t('search.outOfScope'),
+        badgeTone: 'amber',
+        projectId: project.id,
+        projectName,
+        featureId: null,
+        docPath: entry.path,
+        mtime: entry.mtime ?? 0,
+        searchText: [entry.name, entry.path, projectName, '.out-of-scope', 'out-of-scope', 'wontfix', t('search.outOfScope'), t('search.keywordOutOfScope'), t('search.keywordDecision')].filter(Boolean).join(' '),
+      });
+    }
+
     for (const feature of features) {
       if (!feature?.id) continue;
       const featureName = feature.name || feature.id;

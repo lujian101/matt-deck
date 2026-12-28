@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld('matt', {
   revealFile: targetPath => ipcRenderer.invoke('matt:reveal-file', targetPath),
   openFile: targetPath => ipcRenderer.invoke('matt:open-file', targetPath),
   openTerminal: targetPath => ipcRenderer.invoke('matt:open-terminal', targetPath),
+  openLocalOverlaysDir: projectId => ipcRenderer.invoke('matt:open-local-overlays-dir', projectId),
+  getLocalOverlaysDir: projectId => ipcRenderer.invoke('matt:local-overlays-dir', projectId),
   getSkillsCliStatus: () => ipcRenderer.invoke('matt:skills-cli-status'),
   runSkillsCli: input => ipcRenderer.invoke('matt:skills-cli-run', input),
   cancelSkillsCli: jobId => ipcRenderer.invoke('matt:skills-cli-cancel', jobId),
@@ -28,4 +30,24 @@ contextBridge.exposeInMainWorld('matt', {
   buildInfo: () => ipcRenderer.invoke('matt:build-info'),
   getLocale: () => ipcRenderer.invoke('matt:get-locale'),
   setLocale: locale => ipcRenderer.invoke('matt:set-locale', locale),
+  getUpdateState: () => ipcRenderer.invoke('matt:update-state'),
+  checkForUpdates: () => ipcRenderer.invoke('matt:update-check'),
+  downloadUpdate: () => ipcRenderer.invoke('matt:update-download'),
+  cancelUpdateDownload: () => ipcRenderer.invoke('matt:update-cancel'),
+  installUpdate: () => ipcRenderer.invoke('matt:update-install'),
+  setAutoCheckUpdates: enabled => ipcRenderer.invoke('matt:update-set-auto-check', enabled),
+  skipUpdateVersion: version => ipcRenderer.invoke('matt:update-skip-version', version),
+  openUpdateReleasePage: () => ipcRenderer.invoke('matt:update-open-release-page'),
+  onUpdateState: listener => {
+    if (typeof listener !== 'function') return () => {};
+    const wrapped = (_event, state) => listener(state);
+    ipcRenderer.on('matt:update-state', wrapped);
+    return () => ipcRenderer.removeListener('matt:update-state', wrapped);
+  },
+  onOpenUpdateDialog: listener => {
+    if (typeof listener !== 'function') return () => {};
+    const wrapped = (_event, options) => listener(options);
+    ipcRenderer.on('matt:open-update-dialog', wrapped);
+    return () => ipcRenderer.removeListener('matt:open-update-dialog', wrapped);
+  },
 });

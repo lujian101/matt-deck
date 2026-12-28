@@ -71,13 +71,16 @@ describe('catalog inbox and bugs scanning', () => {
     assert.equal(catalog.features[0].issues.length, 1);
     assert.ok(!catalog.other.some(doc => doc.path.includes('.agentic-dev/inbox/') || doc.path.includes('.agentic-dev/bugs/')));
 
-    // Inbox items
-    assert.equal(catalog.inbox.length, 2);
+    // Inbox items (recursive scan includes nested .md, never treats subdir.md itself as a record)
+    assert.equal(catalog.inbox.length, 3);
     const idea = catalog.inbox.find(item => item.path === '.agentic-dev/inbox/01-idea-one.md');
     const plain = catalog.inbox.find(item => item.path === '.agentic-dev/inbox/plain-note.md');
+    const nested = catalog.inbox.find(item => item.path === '.agentic-dev/inbox/subdir.md/ignored.md');
     assert.equal(idea?.title, '支持键盘快捷键');
     assert.equal(typeof idea?.mtime, 'number');
     assert.equal(plain?.title, 'plain-note');
+    assert.equal(nested?.title, 'Nested');
+    assert.ok(!catalog.inbox.some(item => item.path === '.agentic-dev/inbox/subdir.md'));
 
     // Bug items and statuses
     assert.equal(catalog.bugs.length, 8);
@@ -91,6 +94,44 @@ describe('catalog inbox and bugs scanning', () => {
     assert.equal(byPath.get('.agentic-dev/bugs/BUG-2026-006-closed.md')?.status, 'closed');
     assert.equal(byPath.get('.agentic-dev/bugs/BUG-2026-007-wontfix.md')?.status, 'wontfix');
     assert.equal(byPath.get('.agentic-dev/bugs/BUG-2026-008-nostatus.md')?.status, '');
+  });
+
+  it('scans inbox recursively by sender subdir up to depth 3, skips archive/hidden/README, blocks escapes, and keeps bugs non-recursive', async () => {
+    const base = await makeTempDir();
+    const root = path.join(base, 'repo');
+    const outside = path.join(base, 'outside');
+    await writeTree(root, {
+      '.agentic-dev/inbox/top.md': '# 顶层需求\n',
+      '.agentic-dev/inbox/README.md': '# 收件箱说明\n',
+      '.agentic-dev/inbox/liuzhan/20261225-1710_topic.md': '# 刘展的主题\n',
+      '.agentic-dev/inbox/liuzhan/readme.md': '# 成员目录说明\n',
+      '.agentic-dev/inbox/liuzhan/archive/old.md': '# 成员归档\n',
+      '.agentic-dev/inbox/d1/d2/d3/depth-three.md': '# 深度三\n',
+      '.agentic-dev/inbox/d1/d2/d3/d4/depth-four.md': '# 深度四\n',
+      '.agentic-dev/inbox/archive/2026-12/done.md': '# 已归档\n',
+      '.agentic-dev/inbox/_archive/legacy.md': '# 下划线归档\n',
+      '.agentic-dev/inbox/Archive/upper.md': '# 大写归档\n',
+      '.agentic-dev/inbox/.hidden/note.md': '# 隐藏目录笔记\n',
+      '.agentic-dev/bugs/BUG-top.md': '# 顶层缺陷\n\n**Status:** open\n',
+      '.agentic-dev/bugs/liuzhan/BUG-nested.md': '# 嵌套缺陷\n\n**Status:** open\n',
+    });
+    await writeTree(outside, {
+      'secret.md': '# 越界文件\n',
+    });
+    await fs.symlink(outside, path.join(root, '.agentic-dev', 'inbox', 'escape-dir'), process.platform === 'win32' ? 'junction' : 'dir');
+
+    const catalog = await projectCatalog({ id: 'p-rec', name: 'Recursive', root });
+    assert.equal(catalog.error, undefined);
+
+    assert.deepEqual(
+      catalog.inbox.map(item => item.path).sort(),
+      [
+        '.agentic-dev/inbox/d1/d2/d3/depth-three.md',
+        '.agentic-dev/inbox/liuzhan/20261225-1710_topic.md',
+        '.agentic-dev/inbox/top.md',
+      ],
+    );
+    assert.deepEqual(catalog.bugs.map(item => item.path), ['.agentic-dev/bugs/BUG-top.md']);
   });
 
   it('returns empty inbox and bugs arrays when directories do not exist and blocks symlink escapes', async () => {
@@ -362,6 +403,47 @@ describe('HTTP server /api/deck and /api/doc integration for inbox and bugs', ()
       const bugDoc = await bugDocRes.json();
       assert.equal(bugDoc.title, 'BUG-2026-001 滚动抖动');
       assert.match(bugDoc.html, /复现步骤见下/);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it('scans .out-of-scope/*.md archives while skipping README.md and serves them via /api/doc', async () => {
+    const base = await makeTempDir();
+    const appDir = path.join(base, 'app');
+    const proj = path.join(base, 'proj-oos');
+    await fs.mkdir(appDir, { recursive: true });
+    await writeTree(proj, {
+      '.out-of-scope/dark-mode.md': '# 暗色模式定制\n\n原因说明。\n',
+      '.out-of-scope/README.md': '# 说明\n\n应跳过。\n',
+      '.out-of-scope/notes.txt': 'ignored',
+    });
+
+    const configPath = path.join(base, 'deck.local.json');
+    await fs.writeFile(configPath, JSON.stringify({
+      projects: [{ id: 'proj-oos', name: 'OosProj', root: proj }],
+      handoffs: [],
+    }), 'utf8');
+
+    const server = createDeckServer({ configPath, appRoot: appDir });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const deckRes = await fetch(`${baseUrl}/api/deck`);
+      assert.equal(deckRes.status, 200);
+      const deck = await deckRes.json();
+      const [item] = deck.projects;
+      assert.equal(item.outOfScope.length, 1);
+      assert.equal(item.outOfScope[0].path, '.out-of-scope/dark-mode.md');
+      assert.equal(item.outOfScope[0].name, '暗色模式定制');
+
+      const docRes = await fetch(`${baseUrl}/api/doc?project=proj-oos&file=${encodeURIComponent(item.outOfScope[0].path)}`);
+      assert.equal(docRes.status, 200);
+      const doc = await docRes.json();
+      assert.equal(doc.title, '暗色模式定制');
+      assert.match(doc.html, /原因说明/);
     } finally {
       await new Promise(resolve => server.close(resolve));
     }

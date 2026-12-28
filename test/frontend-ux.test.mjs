@@ -3,6 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import { uiIcon } from '../public/icons.mjs';
 import {
+  LEGACY_ASSESSMENT_STORAGE_KEY,
+  OVERLAY_CARD_MAX_BADGES,
+  OVERLAY_PREFS_STORAGE_KEY,
+  readOverlayPrefs,
+  resolveIssueOverlays,
+  writeOverlayPrefs,
+} from '../public/overlays.mjs';
+import {
   ISSUE_FILTERS,
   applyIssueFilter,
   bindNavigationMenu,
@@ -175,145 +183,112 @@ function makeProject(issues, extra = {}) {
   };
 }
 
-test('assessment summary counts all implementation tickets and excludes exploration tickets', () => {
-  const withStars = (id, stars) => makeIssue({ id, assessment: { difficulty: { stars }, risk: 'low', visibility: 'direct', checkpoint: 'none' } });
+test('project page removes specialized assessment summary, checkpoints and 4-dropdown filter bar in favor of generic overlay menu', () => {
+  const withStars = (id, stars) => makeIssue({ id, assessment: { difficulty: { stars }, risk: 'low', visibility: 'direct', checkpoint: 'recommended' } });
   const project = makeProject([
-    withStars('1', 1), withStars('2', 3), withStars('3', 3),
+    withStars('1', 1), withStars('2', 3),
     makeIssue({ id: '4', assessmentStale: true }),
-    makeIssue({ id: '5' }),
     { ...withStars('6', 5), kind: 'exploration' },
   ]);
-  project.features[0].assessment = { status: 'partial', assessedAt: '2026-12-22T10:00:00Z' };
+  project.features[0].assessment = { status: 'valid', assessedAt: '2026-12-22T10:00:00Z' };
   for (const locale of ['zh-CN', 'en']) {
     setLocale(locale);
-    const html = projectPage(project, 'feat-1', { mode: 'tickets', issueFilter: 'actionable', issueQuery: 'absent' });
-    const summary = html.match(/<section[^>]*id="assessment-summary"[\s\S]*?<\/section>/)?.[0];
-    assert.ok(summary, `${locale}: show summary even when original filters match no tickets`);
-    assert.ok(summary.includes(locale === 'zh-CN' ? '有效 3 / 5 · 待复核 1' : 'Valid 3 / 5 · Needs review 1'));
-    assert.ok(summary.includes(locale === 'zh-CN' ? '1 星 · 1' : '1 star · 1'));
-    assert.ok(summary.includes(locale === 'zh-CN' ? '3 星 · 2' : '3 stars · 2'));
-    assert.ok(summary.includes(locale === 'zh-CN' ? '5 星 · 0' : '5 stars · 0'));
+    const html = projectPage(project, 'feat-1', { mode: 'tickets', overlayMenuOpen: true });
+    assert.ok(!html.includes('id="assessment-summary"'), `${locale}: no assessment summary card`);
+    assert.ok(!html.includes('id="assessment-checkpoints"'), `${locale}: no pause recommendations card`);
+    assert.ok(!html.includes('assessment-filter-bar'), `${locale}: no 4-dropdown assessment filter bar`);
+    assert.ok(!html.includes('data-assessment-toggle'), `${locale}: no dedicated assessment toggle button`);
+    assert.ok(!html.includes('data-assessment-clear'), `${locale}: no clear assessment filters button`);
+    assert.match(html, /data-overlay-menu-toggle="true"[^>]* aria-expanded="true"/);
+    assert.match(html, /data-overlay-layer-toggle="in-progress"/);
+    assert.match(html, /data-overlay-layer-toggle="assessment"/);
   }
 });
 
-test('native keyword search ignores the optional assessment badges', () => {
-  const card = {
-    dataset: {}, textContent: 'NativeCritical risk',
-    childNodes: [{ textContent: 'Native' }, { textContent: 'Critical risk', matches: key => key === '.issue-assessment' }],
-  };
-  const scope = { querySelector: key => key === '.issue-grid' ? { querySelectorAll: () => [card] } : null };
-  applyIssueFilter(scope, { issueQuery: 'Critical' });
-  assert.equal(card.hidden, true);
-  applyIssueFilter(scope, { issueQuery: 'Native' });
-  assert.equal(card.hidden, false);
-});
-
-test('assessment selections intersect the existing status and text filters and clear independently', () => {
-  const makeAssessed = (id, name, overrides = {}) => makeIssue({
-    id, name, assessment: { difficulty: { stars: 3 }, risk: 'high', visibility: 'scenario', checkpoint: 'recommended', ...overrides },
+test('ticket keyword search matches enabled overlay active and badge labels and drops disabled layers', () => {
+  const assessed = makeIssue({
+    id: '1',
+    name: '原生任务甲',
+    inProgress: { state: 'in-progress', note: '处理中' },
+    assessment: { difficulty: { stars: 4 }, risk: 'critical', visibility: 'scenario', checkpoint: 'none' },
   });
-  const project = makeProject([
-    makeAssessed('1', '目标甲'), makeAssessed('2', '目标乙', { risk: 'low' }),
-    makeAssessed('3', '目标丙', { visibility: 'internal' }), makeAssessed('4', '目标丁', { checkpoint: 'optional' }),
-    makeAssessed('5', '目标戊', { difficulty: { stars: 2 } }), makeAssessed('6', '其他票'),
-    { ...makeAssessed('7', '目标受阻'), waiting: ['1'], actionable: false }, makeIssue({ id: '8', name: '目标无评估' }),
-  ]);
-  project.features[0].assessment = { status: 'valid' };
-  const view = { mode: 'tickets', issueFilter: 'actionable', issueQuery: '目标' };
-  projectPage(project, 'feat-1', view);
-  view.assessmentFilters = { stars: '3', risk: 'high', visibility: 'scenario', checkpoint: 'recommended' };
-  const html = projectPage(project, 'feat-1', view);
-  for (const [facet, value] of Object.entries(view.assessmentFilters)) {
-    assert.match(html, new RegExp(`id="assessment-${facet}"[^>]*>[\\s\\S]*?<option value="${value}" selected>`));
-  }
-  // Drive the actual list update using card markup from the public project view.
-  const cards = issueCards(html).map(card => {
+  const plain = makeIssue({ id: '2', name: '原生任务乙' });
+  const project = makeProject([assessed, plain]);
+  project.features[0].assessment = { status: 'valid', assessedAt: '2026-12-22T10:00:00Z' };
+
+  const parseCards = html => (html.match(/<article class="panel issue[^"]*"[^>]*>[\s\S]*?<\/article>/g) ?? []).map(card => {
     const attr = key => card.match(new RegExp(`data-${key}="([^"]*)"`))?.[1] ?? '';
-    return { dataset: { issue: attr('issue'), filters: attr('filters'), assessmentFacets: attr('assessment-facets') }, textContent: card.slice(card.indexOf('>') + 1).split('</article>')[0].replace(/<[^>]+>/g, ' ') };
+    return {
+      dataset: { issue: attr('issue'), filters: attr('filters'), overlaySearch: attr('overlay-search') },
+      textContent: card.slice(card.indexOf('>') + 1).split('</article>')[0].replace(/<[^>]+>/g, ' '),
+    };
   });
-  const grid = { querySelectorAll: () => cards };
-  const count = {}, emptyMessage = {};
-  const scope = { querySelector: selector => ({ '.issue-grid': grid, '#filter-count': count, '#filter-empty': emptyMessage })[selector] };
-  const visible = () => cards.filter(card => !card.hidden).map(card => card.dataset.issue);
 
-  applyIssueFilter(scope, view);
-  assert.deepEqual(visible(), ['1']);
-  assert.match(count.textContent, /1 \/ 8|1\/8/);
-  view.issueFilter = 'blocked';
-  applyIssueFilter(scope, view);
-  assert.deepEqual(visible(), ['7']);
-  view.issueQuery = '不存在';
-  applyIssueFilter(scope, view);
-  assert.deepEqual(visible(), []);
-  assert.equal(emptyMessage.hidden, false);
+  setLocale('zh-CN');
+  const enabledHtml = projectPage(project, 'feat-1', { mode: 'tickets' });
+  const enabledCards = parseCards(enabledHtml);
+  const scopeEnabled = { querySelector: selector => selector === '.issue-grid' ? { querySelectorAll: () => enabledCards } : null };
+  applyIssueFilter(scopeEnabled, { issueQuery: '严重风险' });
+  assert.deepEqual(enabledCards.filter(c => !c.hidden).map(c => c.dataset.issue), ['1']);
+  applyIssueFilter(scopeEnabled, { issueQuery: '开发中' });
+  assert.deepEqual(enabledCards.filter(c => !c.hidden).map(c => c.dataset.issue), ['1']);
 
-  view.issueFilter = 'actionable';
-  view.issueQuery = '目标';
-  view.assessmentFilters = {};
-  applyIssueFilter(scope, view);
-  assert.deepEqual(visible(), ['1', '2', '3', '4', '5', '8']);
-  assert.equal(emptyMessage.hidden, true);
-  assert.equal(view.issueFilter, 'actionable');
-  assert.equal(view.issueQuery, '目标');
-  const graph = projectPage(project, 'feat-1', { ...view, mode: 'graph', assessmentFilters: { risk: 'critical' } });
-  assert.equal(issueCards(graph).length, 8);
+  // Disabling the assessment layer removes its badges and stops keyword search from matching them.
+  const disabledAssessHtml = projectPage(project, 'feat-1', { mode: 'tickets', overlayPrefs: { assessment: false } });
+  const disabledAssessCards = parseCards(disabledAssessHtml);
+  const scopeDisabled = { querySelector: selector => selector === '.issue-grid' ? { querySelectorAll: () => disabledAssessCards } : null };
+  applyIssueFilter(scopeDisabled, { issueQuery: '严重风险' });
+  assert.deepEqual(disabledAssessCards.filter(c => !c.hidden).map(c => c.dataset.issue), []);
+  applyIssueFilter(scopeDisabled, { issueQuery: '开发中' });
+  assert.deepEqual(disabledAssessCards.filter(c => !c.hidden).map(c => c.dataset.issue), ['1']);
 });
 
-test('pause recommendations link to original tickets, then filters clear as assessments or scope change', () => {
-  const recommended = { difficulty: { stars: 4 }, risk: 'high', visibility: 'direct', checkpoint: 'recommended' };
-  const blocked = makeIssue({ id: '1', path: '.scratch/demo/issues/01-blocked.md', name: '受阻目标', waiting: ['2'], actionable: false, assessment: recommended });
-  const finished = makeIssue({ id: '2', path: '.scratch/demo/issues/02-finished.md', name: '完成目标', complete: true, ready: false, actionable: false, status: 'done', assessment: recommended });
-  const other = makeIssue({ id: '3', path: '.scratch/demo/issues/03-other.md', name: '其他目标', assessment: { ...recommended, checkpoint: 'optional' } });
-  const project = makeProject([blocked, finished, other]);
-  const feature = project.features[0];
-  feature.assessment = { status: 'valid' };
-  project.features.push({ ...feature, id: 'feat-2' });
-  const view = { mode: 'tickets', issueFilter: 'actionable', issueQuery: '目标' };
-  const html = projectPage(project, 'feat-1', view);
-  const checklist = html.match(/<section[^>]*id="assessment-checkpoints"[\s\S]*?<\/section>/)?.[0];
-  assert.ok(checklist);
-  for (const [issue, stateLabel] of [[blocked, '有阻塞'], [finished, '已完成']]) {
-    assert.ok(checklist.includes(`data-doc="${issue.path}" data-project="${project.id}" data-detail-type="issue"`));
-    assert.ok(checklist.includes(issue.name));
-    assert.ok(checklist.includes(stateLabel));
-  }
-  assert.ok(checklist.indexOf(blocked.name) < checklist.indexOf(finished.name));
-  assert.ok(!checklist.includes(other.name));
-  assert.ok(!checklist.includes('可开工'));
-  const overview = renderOverview({ projects: [project], actionableOpen: true });
+test('overlay preferences persist per layer and migrate legacy matt-show-assessment preference', () => {
+  const backing = new Map([[LEGACY_ASSESSMENT_STORAGE_KEY, 'false']]);
+  const storage = {
+    getItem: key => backing.get(key) ?? null,
+    setItem: (key, value) => backing.set(key, String(value)),
+  };
+  assert.deepEqual(readOverlayPrefs(storage), { assessment: false });
+  writeOverlayPrefs(storage, { assessment: true, 'in-progress': false });
+  assert.deepEqual(JSON.parse(backing.get(OVERLAY_PREFS_STORAGE_KEY)), { assessment: true, 'in-progress': false });
+  assert.deepEqual(readOverlayPrefs(storage), { assessment: true, 'in-progress': false });
+});
 
-  view.assessmentFilters = { stars: '4', checkpoint: 'recommended' };
-  feature.issues = [{ ...blocked, assessment: undefined, assessmentStale: true }, finished, other];
-  feature.assessment = { status: 'partial' };
-  const partial = projectPage(project, 'feat-1', view);
-  assert.ok(!partial.includes('id="assessment-checkpoints"'));
-  assert.ok(!partial.includes('id="assessment-checkpoint"'));
-  assert.ok(partial.includes('有效 2 / 3 · 待复核 1'));
-  assert.deepEqual(view.assessmentFilters, { stars: '4' });
-
-  feature.issues = [blocked, finished, other];
-  feature.assessment = { status: 'valid' };
-  const restored = projectPage(project, 'feat-1', view);
-  assert.ok(restored.includes('id="assessment-checkpoints"'));
-  assert.match(restored, /id="assessment-checkpoint"[^>]*><option value="all" selected>/);
-  assert.ok(restored.includes('有效 3 / 3 · 待复核 0'));
-  assert.equal(renderOverview({ projects: [project], actionableOpen: true }), overview);
-
-  for (const change of ['closed', 'invalid', 'missing', 'switch']) {
-    feature.assessment = { status: 'valid' };
-    view.showAssessment = true;
-    projectPage(project, 'feat-1', view);
-    view.assessmentFilters = { stars: '4', checkpoint: 'recommended', risk: 'high' };
-    if (change === 'closed') view.showAssessment = false;
-    if (change === 'invalid') feature.assessment = { status: 'invalid', reason: 'format' };
-    if (change === 'missing') delete feature.assessment;
-    const updated = projectPage(project, change === 'switch' ? 'feat-2' : 'feat-1', view);
-    assert.deepEqual(view.assessmentFilters, {}, change);
-    assert.equal(view.issueFilter, 'actionable');
-    assert.equal(view.issueQuery, '目标');
-    assert.equal(updated.includes('id="assessment-summary"'), change === 'switch');
-    assert.equal(updated.includes('id="assessment-checkpoints"'), change === 'switch');
-  }
+test('resolveIssueOverlays enforces 1 active slot (local state priority) and round-robin max 3 badges with overflow', () => {
+  const issue = makeIssue({
+    id: '1',
+    overlays: {
+      'layer-a': {
+        active: { label: '活跃甲', tone: 'info' },
+        badges: [{ label: '徽章一', tone: 'neutral' }, { label: '徽章二', tone: 'info' }],
+        tooltipLines: ['提示甲'],
+      },
+      'layer-b': {
+        active: { label: '活跃乙（应忽略）', tone: 'warn' },
+        badges: [{ label: '徽章三', tone: 'warn' }, { label: '徽章四（超上限）', tone: 'danger' }],
+        tooltipLines: ['提示乙'],
+      },
+      'in-progress': {
+        active: { label: '等待回复', tone: 'warn' },
+      },
+    },
+  });
+  const layers = [
+    { id: 'layer-a', label: '层甲', defaultEnabled: true },
+    { id: 'layer-b', label: '层乙', defaultEnabled: true },
+    { id: 'in-progress', label: '本地工作状态', defaultEnabled: true },
+  ];
+  const resolved = resolveIssueOverlays(issue, { prefs: {}, layers });
+  // Local work state always takes priority for the active slot even when listed later.
+  assert.equal(resolved.active.label, '等待回复');
+  assert.equal(resolved.activeLayerId, 'in-progress');
+  // Round-robin guarantees every badge-carrying layer gets at least 1 slot before second badges fill in.
+  assert.equal(resolved.badges.length, OVERLAY_CARD_MAX_BADGES);
+  assert.deepEqual(resolved.badges.map(b => b.label), ['徽章一', '徽章三', '徽章二']);
+  assert.equal(resolved.overflowCount, 1);
+  assert.ok(resolved.tooltipLines.some(line => line.includes('徽章四（超上限）')));
+  assert.ok(resolved.searchText.includes('徽章四（超上限）'));
 });
 
 test('sliceAttention caps at 6 when collapsed and expands all when toggled', () => {
@@ -527,7 +502,7 @@ test('projectPage renders status quick-filter chips with counts and preserves ac
   assert.match(html, /data-filters="all incomplete blocked"/);
 });
 
-test('list and graph assessment cards retain stars, critical risk and visibility with a persistent display toggle', () => {
+test('list and graph overlay cards retain stars, critical risk and visibility with generic overlay layer toggle', () => {
   const issue = { ...makeIssue({ id: '1', name: 'Long ticket title' }), assessment: { difficulty: { stars: 1 }, risk: 'critical', visibility: 'scenario' } };
   const project = makeProject([issue]);
   project.features[0].assessment = { status: 'valid', assessedAt: '2026-12-22T10:00:00Z' };
@@ -537,11 +512,11 @@ test('list and graph assessment cards retain stars, critical risk and visibility
       const html = projectPage(project, 'feat-1', { mode });
       const names = locale === 'zh-CN' ? ['1 星', '严重风险', '操作后可见'] : ['1 star', 'Critical risk', 'Visible after action'];
       for (const name of names) assert.ok(html.includes(name), `${mode} ${locale}: ${name}`);
-      assert.match(html, /data-assessment-toggle="true"[^>]* aria-pressed="true"/);
+      assert.match(html, /aria-checked="true"[^>]*data-overlay-layer-toggle="assessment"/);
       assert.match(html, /Long ticket title/);
-      const hidden = projectPage(project, 'feat-1', { mode, showAssessment: false });
-      assert.ok(!hidden.includes('issue-assessment'));
-      assert.match(hidden, /data-assessment-toggle="true"[^>]* aria-pressed="false"/);
+      const hidden = projectPage(project, 'feat-1', { mode, overlayPrefs: { assessment: false } });
+      assert.ok(!hidden.includes('issue-overlays'));
+      assert.match(hidden, /aria-checked="false"[^>]*data-overlay-layer-toggle="assessment"/);
       assert.match(hidden, /Long ticket title/);
     }
   }
@@ -818,6 +793,39 @@ test('dockAcceptanceEditing blocks the refresh while the confirm bar, focus or u
     activeElement: null,
   };
   assert.equal(dockAcceptanceEditing(dirtyEditor), true, 'unsaved acceptance edits hold the refresh');
+
+  const withWorkNote = (value, savedNote) => ({
+    querySelector: selector => (selector === '#dock [data-work-note]' ? { value, dataset: { savedNote } } : null),
+    activeElement: null,
+  });
+  assert.equal(dockAcceptanceEditing(withWorkNote('正在输入', '已保存的备注')), true, 'an unsaved work-note edit holds the refresh');
+  assert.equal(dockAcceptanceEditing(withWorkNote('已保存的备注', '已保存的备注')), false, 'a saved work note lets the refresh run');
+  assert.equal(dockAcceptanceEditing(withWorkNote('', undefined)), false, 'a note that was never stored is not dirty while empty');
+});
+
+test('app wires the in-progress bar of the dock: note editing, clearing, focus and refresh protection', async () => {
+  const appSource = await publicFile('app.js');
+  const delegation = appSource.slice(appSource.indexOf("document.addEventListener('click'"), appSource.indexOf("main.addEventListener('click'"));
+  for (const attribute of ['[data-work-save]', '[data-work-clear]']) {
+    assert.ok(delegation.includes(attribute), 'the click delegation knows ' + attribute);
+  }
+  assert.ok(delegation.includes('if (clearing) await clearTicketWork(data.project, data.path);'), 'the bar clears the mark through the shared clearing call');
+  assert.ok(delegation.includes('else await setTicketWork(data.project, data.path, note);'), 'the bar saves the note through the shared marking call');
+  assert.ok(appSource.includes("} else if (item.action === 'ticket-work-note') {\n      focusDockWorkNote(item.payload.projectId, item.payload.path);"), 'the context menu focuses the dock note input');
+  assert.ok(appSource.includes("} else if (item.action === 'ticket-work-clear') {\n      await clearTicketWork(item.payload.projectId, item.payload.path);"), 'the context menu clears through the same call as the bar');
+  assert.ok(appSource.includes("if (event.key !== 'Enter' || !event.target.matches?.('[data-work-note]')) return;"), 'Enter inside the note input saves');
+  assert.ok(appSource.includes("event.target.closest('.dock-in-progress')?.querySelector('[data-work-save]')?.click();"));
+  assert.ok(appSource.includes("const wanted = dockWorkNoteFocus?.projectId === projectId && dockWorkNoteFocus?.path === detail.path;"), 'only the ticket asked for receives the focus request');
+  assert.ok(appSource.includes('if (input) focusWorkNoteInput(input);'), 'a rendered ticket detail hands focus to the note input when asked or kept');
+  assert.ok(appSource.includes('if (workSlot.dataset.workState !== signature) {'), 'the dock bar re-renders when the work state changes and only then');
+  assert.ok(appSource.includes("settleTicketWork(projectId, ticketPath, result.inProgress, note !== undefined ? t('ticketInProgress.noteSaved') : t('ticketInProgress.marked'));"), 'marking and note saving each report their own outcome');
+  assert.ok(appSource.includes("settleTicketWork(projectId, ticketPath, undefined, t('ticketInProgress.cleared'));"), 'clearing reports its outcome');
+  assert.ok(!appSource.includes('window.prompt'), 'no window.prompt anywhere in the app');
+
+  const style = await publicFile('style.css');
+  assert.match(style, /\.dock-work-slot:empty \{ display: none; \}/, 'an empty slot takes no space');
+  assert.match(style, /\.dock-in-progress \{/);
+  assert.match(style, /\.dock-in-progress-note input \{[^}]*min-width: 0;/, 'the note input can shrink on narrow screens');
 });
 
 test('app wires acceptance saving, the inline confirm, refresh blocking and project-change subscription', async () => {
@@ -4099,4 +4107,165 @@ test('project tree markup renders handle outside link, stable per-project icon a
   } finally {
     setLocale(previous);
   }
+});
+
+test('in-progress tickets show a reserved active slot on list cards and graph nodes, apart from the assessment badges', async () => {
+  const work = note => ({ state: 'in-progress', note, updatedAt: '2026-12-26T04:00:00.000Z', source: 'manual' });
+  const assessed = { difficulty: { stars: 3 }, risk: 'high', visibility: 'direct', checkpoint: 'none' };
+  const project = makeProject([
+    makeIssue({ id: '1', name: '开发中的票', inProgress: work('ZCode 会话 <A> & "备注"'), assessment: assessed }),
+    makeIssue({ id: '2', name: '未标记的票', assessment: assessed }),
+    makeIssue({ id: '3', name: '待验收的开发中票', status: 'awaiting-human-acceptance', acceptance: true, requiresHumanAcceptance: true, inProgress: work('') }),
+    { ...makeIssue({ id: '4', name: '调研中的探索票', type: 'research' }), kind: 'exploration', inProgress: work('') },
+    makeIssue({ id: '5', name: '已完成票', complete: true, ready: false, actionable: false, status: 'done', inProgress: work('残留') }),
+  ]);
+  project.features[0].assessment = { status: 'valid' };
+  const cardOf = (html, id) => (html.match(/<article class="panel issue[^"]*"[^>]*>[\s\S]*?<\/article>/g) ?? [])
+    .find(card => card.includes(' data-issue="' + id + '"')) ?? '';
+  const leadOf = card => card.match(/<div class="card-top-lead">([\s\S]*?)<\/div><small>/)?.[1] ?? '';
+  const overlaysOf = card => card.match(/<div class="issue-overlays">([\s\S]*?)<\/div>/)?.[1] ?? '';
+  const titleOf = card => card.match(/ title="([^"]*)"/)?.[1] ?? '';
+
+  for (const mode of ['tickets', 'graph']) {
+    const html = projectPage(project, 'feat-1', { mode });
+    const marked = cardOf(html, '1');
+    assert.match(marked, /^<article class="panel issue is-overlay-active overlay-active-accent is-in-progress" data-issue="1"/, mode + ': a marked card carries the generic active overlay class');
+    // The active badge leads the badge row (after the graph drag handle);
+    // the overlay badges keep their own row below the title.
+    assert.match(leadOf(marked), /^(?:<button[^>]*>⋮⋮<\/button>)?<span class="badge overlay-active overlay-tone-accent">开发中<\/span><span class="badge/, mode + ': the active badge leads the badge row');
+    assert.doesNotMatch(leadOf(marked), /星|风险/, mode + ': assessment badges never share the badge row');
+    assert.match(overlaysOf(marked), /3 星/, mode + ': the overlay badge row is still there');
+    assert.doesNotMatch(overlaysOf(marked), /开发中/, mode + ': the active badge never joins the overlay badge row');
+    // A work note is a plain-text tooltip line under the path, never card text.
+    assert.equal(titleOf(marked), '.scratch/demo/issues/01-default.md\nZCode 会话 &lt;A&gt; &amp; &quot;备注&quot;', mode);
+    assert.equal(marked.split('ZCode 会话').length - 1, 1, mode + ': the note appears once, in the tooltip');
+    assert.doesNotMatch(marked, /<A>/, mode + ': the note never reaches the markup unescaped');
+
+    assert.match(cardOf(html, '2'), /^<article class="panel issue" data-issue="2"/, mode + ': an unmarked card keeps its markup');
+    assert.doesNotMatch(cardOf(html, '2'), /is-overlay-active|overlay-active/, mode);
+    assert.equal(titleOf(cardOf(html, '2')), '.scratch/demo/issues/01-default.md', mode + ': no note, no tooltip line');
+
+    const waiting = cardOf(html, '3');
+    assert.match(waiting, /^<article class="panel issue is-overlay-active overlay-active-accent is-in-progress"/, mode + ': a ticket waiting for acceptance keeps the mark');
+    assert.match(leadOf(waiting), /<span class="badge overlay-active overlay-tone-accent">开发中<\/span><span class="badge[^"]*">[^<]*<\/span><span class="badge amber">/, mode);
+    assert.equal(titleOf(waiting), '.scratch/demo/issues/01-default.md', mode + ': an empty note adds no tooltip line');
+
+    const exploration = cardOf(html, '4');
+    assert.match(leadOf(exploration), /<span class="badge overlay-active overlay-tone-accent">开发中<\/span>[\s\S]*<span class="badge issue-type/, mode + ': exploration tickets show the mark beside their type badge');
+
+    // A settled ticket never shows a mark, even if a stale state is still attached.
+    assert.match(cardOf(html, '5'), /^<article class="panel issue" data-issue="5"/, mode);
+    assert.doesNotMatch(cardOf(html, '5'), /is-overlay-active|in-progress|残留/, mode);
+    assert.doesNotMatch(html, /\sstyle=|\son[a-z]+\s*=/i, mode + ': no inline styles or handlers');
+
+    // Disabling the in-progress layer hides the active slot on both list cards and graph nodes.
+    const hiddenWork = projectPage(project, 'feat-1', { mode, overlayPrefs: { 'in-progress': false } });
+    assert.doesNotMatch(cardOf(hiddenWork, '1'), /is-overlay-active|overlay-active/, mode + ': hiding in-progress layer clears active slot');
+  }
+
+  // The overview lists offer the same context menu, so their rows reflect the mark too.
+  const overview = renderOverview({ projects: [project], actionableOpen: true, humanOpen: true });
+  assert.match(overview, /待验收的开发中票[\s\S]{0,700}?<div class="actions"><span class="badge in-progress">开发中<\/span>/);
+  assert.match(overview, /未标记的票[\s\S]{0,700}?<div class="actions"><span class="badge(?! in-progress)/);
+
+  const previous = getLocale();
+  try {
+    setLocale('en');
+    assert.match(cardOf(projectPage(project, 'feat-1', { mode: 'tickets' }), '1'), /<span class="badge overlay-active overlay-tone-accent">In progress<\/span>/);
+  } finally {
+    setLocale(previous);
+  }
+
+  // Wiring: the menu receives the ticket record, both actions reach the API,
+  // and the confirmed state is applied before the repaint.
+  const [appSource, style] = await Promise.all([publicFile('app.js'), publicFile('style.css')]);
+  assert.match(appSource, /const issue = docEl\.dataset\.ctxKind === 'issue' \? findDockRecord\(project, \{ type: 'issue', path: relPath \}\)\?\.record : null;/);
+  assert.match(appSource, /buildDocMenuItems\(\{[\s\S]*?\bissue,[\s\S]*?hasCheckPrompt,/);
+  assert.match(appSource, /await setTicketWork\(item\.payload\.projectId, item\.payload\.path, undefined, item\.payload\.state\);\s*\} else if \(item\.action === 'ticket-work-clear'\) \{\s*await clearTicketWork\(item\.payload\.projectId, item\.payload\.path\);/);
+  assert.match(appSource, /async function setTicketWork\(projectId, ticketPath, note = undefined, stateId = undefined\) \{[\s\S]*?api\('\/api\/ticket-in-progress', \{\s*method: 'PUT'/);
+  assert.match(appSource, /function settleTicketWork\(projectId, ticketPath, workState, message\) \{\s*applyTicketWorkState\(projectId, ticketPath, workState\);\s*paint\(\);\s*void refresher\.trigger\(\);/, 'the confirmed state is applied before the repaint and then reconciled');
+  assert.match(style, /\.issue\.is-overlay-active::before,\s*\.issue\.is-in-progress::before\s*\{/);
+  assert.match(style, /\.badge\.in-progress\s*\{/);
+});
+
+test('custom overlay menu, +N overflow badge, work-states dialog and AI guide dialog render cleanly under strict CSP', async () => {
+  const {
+    buildCustomOverlayAiPrompt,
+    customOverlayGuideDialogMarkup,
+    overlayBadgesMarkup,
+    overlayMenuMarkup,
+    workStatesDialogMarkup,
+  } = await import('../public/overlays.mjs');
+  const { buildTicketWorkItems } = await import('../public/context-menu.mjs');
+  const { dockInteractiveMarkup } = await import('../public/dock.mjs');
+
+  // Overflow badge markup
+  const overflowHtml = overlayBadgesMarkup([
+    { label: 'P0', tone: 'danger' },
+    { label: '★★ 2 星', tone: 'neutral' },
+    { label: '2h', tone: 'info' },
+  ], 2);
+  assert.match(overflowHtml, /class="badge overlay-badge overlay-overflow overlay-tone-neutral"[^>]*>\+2<\/span>/);
+
+  // Overlay menu shows custom layer source badge and footer management entries
+  const menuHtml = overlayMenuMarkup([
+    { id: 'in-progress', label: '本地工作状态', defaultEnabled: true },
+    { id: 'sprint-plan', label: '迭代排期', defaultEnabled: true, source: 'project' },
+    { id: 'personal', label: '个人标记', defaultEnabled: true, source: 'local' },
+  ], {}, true);
+  assert.match(menuHtml, /规格旁/);
+  assert.match(menuHtml, /本机/);
+  assert.match(menuHtml, /data-overlay-manage-states="true"/);
+  assert.match(menuHtml, /data-overlay-custom-guide="true"/);
+
+  // Context menu expands flat switch items when multiple custom states exist
+  const workStates = [
+    { id: 'in-progress', label: '开发中', tone: 'accent' },
+    { id: 'waiting-api', label: '待联调', tone: 'warn' },
+    { id: 'paused', label: '暂缓', tone: 'neutral' },
+  ];
+  const openIssue = makeIssue({ id: '1', path: '.scratch/demo/issues/01.md', complete: false, cancelled: false });
+  const unmarkedItems = buildTicketWorkItems({ project: { id: 'p1' }, rel: openIssue.path, kind: 'issue', issue: openIssue, workStates });
+  assert.deepEqual(unmarkedItems.map(i => i.payload.state), ['in-progress', 'waiting-api', 'paused']);
+
+  const markedIssue = makeIssue({
+    id: '1',
+    path: '.scratch/demo/issues/01.md',
+    complete: false,
+    cancelled: false,
+    inProgress: { state: 'waiting-api', label: '待联调', tone: 'warn', note: '等接口', updatedAt: '2026-12-28T06:00:00Z', source: 'manual' },
+  });
+  const markedItems = buildTicketWorkItems({ project: { id: 'p1' }, rel: markedIssue.path, kind: 'issue', issue: markedIssue, workStates });
+  assert.deepEqual(markedItems.filter(i => i.action === 'ticket-work-set').map(i => i.payload.state), ['in-progress', 'paused']);
+  assert.ok(markedItems.some(i => i.action === 'ticket-work-clear'));
+
+  // Dock interactive bar offers state switcher dropdown and handles deleted state safely
+  const barHtml = dockInteractiveMarkup({ projectId: 'p1', issue: markedIssue, workStates });
+  assert.match(barHtml, /data-work-state-select/);
+  assert.match(barHtml, /class="dock-in-progress overlay-tone-warn"/);
+  const deletedIssue = makeIssue({
+    id: '2',
+    path: '.scratch/demo/issues/02.md',
+    complete: false,
+    cancelled: false,
+    inProgress: { state: 'old-state', label: '旧自定义态', tone: 'info', note: '保留备注', updatedAt: '2026-12-28T06:00:00Z', source: 'manual' },
+  });
+  const deletedBar = dockInteractiveMarkup({ projectId: 'p1', issue: deletedIssue, workStates });
+  assert.match(deletedBar, /旧自定义态（已移除）/);
+  assert.match(deletedBar, /保留备注/);
+
+  // Dialog markups escape untrusted text and emit zero inline styles/handlers
+  const statesDialog = workStatesDialogMarkup(workStates);
+  const guideDialog = customOverlayGuideDialogMarkup({
+    project: { id: 'p1', name: 'Demo <script>' },
+    feature: { id: '.scratch/demo' },
+    isDesktop: true,
+    localDir: 'C:/Users/demo/overlays/p1',
+    diagnostics: [{ layerId: 'broken', tone: 'danger', text: 'bad <img>' }],
+  });
+  const aiPrompt = buildCustomOverlayAiPrompt({ projectName: 'Demo', featureId: '.scratch/demo', targetMode: 'project' });
+  assert.ok(aiPrompt.includes('.scratch/demo/overlays/<layer-name>.json'));
+  assert.ok(guideDialog.includes('data-open-local-overlays="p1"'));
+  assert.ok(guideDialog.includes('bad &lt;img&gt;'));
+  assert.doesNotMatch(statesDialog + guideDialog + barHtml + menuHtml + overflowHtml, /\sstyle=|\son[a-z]+\s*=/i);
 });

@@ -211,6 +211,7 @@ export function createProjectsWatcher({
   configPath,
   appRoot,
   defaultProjectsEnv,
+  localOverlaysDir = '',
   onProjectsChanged,
   debounceMs = 600,
   readConfigImpl,
@@ -222,6 +223,7 @@ export function createProjectsWatcher({
   const configBase = path.basename(configFile);
   const projectWatchers = new Map();
   let configWatcher = null;
+  let localOverlaysWatcher = null;
   let timer = null;
   let closed = false;
   let syncChain = Promise.resolve();
@@ -419,8 +421,32 @@ export function createProjectsWatcher({
     return { orderOnlyChange };
   }
 
+  function watchLocalOverlaysDir() {
+    if (!localOverlaysDir || localOverlaysWatcher || closed) return;
+    const resolved = path.resolve(localOverlaysDir);
+    if (!fs.existsSync(resolved)) return;
+    try {
+      localOverlaysWatcher = watchImpl(resolved, { recursive: true }, (_eventType, filename) => {
+        if (closed || isIgnoredChange(filename)) return;
+        scheduleNotify();
+      });
+      localOverlaysWatcher.on?.('error', () => {
+        if (localOverlaysWatcher) closeWatcher(localOverlaysWatcher);
+        localOverlaysWatcher = null;
+      });
+    } catch {
+      localOverlaysWatcher = null;
+    }
+  }
+
   function queueSync() {
-    syncChain = syncChain.then(syncProjects, syncProjects);
+    syncChain = syncChain.then(async () => {
+      watchLocalOverlaysDir();
+      return syncProjects();
+    }, async () => {
+      watchLocalOverlaysDir();
+      return syncProjects();
+    });
     return syncChain;
   }
 
@@ -445,9 +471,14 @@ export function createProjectsWatcher({
       closeWatcher(configWatcher);
       configWatcher = null;
     }
+    if (localOverlaysWatcher) {
+      closeWatcher(localOverlaysWatcher);
+      localOverlaysWatcher = null;
+    }
   }
 
   watchConfigDir();
+  watchLocalOverlaysDir();
   const ready = queueSync();
   return { close, refresh: queueSync, observeCatalog, ready };
 }

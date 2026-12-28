@@ -72,8 +72,19 @@ test('release.yml builds three platforms on version tags and uploads a seed-free
   assert.match(release, /MATT_DECK_INCLUDE_SEED:\s*['"]?0['"]?/);
   assert.match(release, /build\/seed-deck\.json/);
   assert.match(release, /gh release create[\s\S]*?--draft/);
+  assert.match(release, /SHA256SUMS\.txt/);
+  assert.match(release, /releases\/generate-notes/);
   assert.match(release, /SmartScreen/);
   assert.match(release, /Gatekeeper/);
+});
+
+test('app-update root module is wired for syntax checks and packaging', async () => {
+  const pkg = JSON.parse(await read('package.json'));
+  const config = await read('electron-builder.yml');
+  assert.ok(pkg.scripts.check.includes('node --check app-update.mjs'));
+  assert.ok(pkg.scripts.check.includes('node --check desktop/updater.mjs'));
+  assert.ok(pkg.scripts.check.includes('node --check public/update-dialog.mjs'));
+  assert.match(config, /^\s*-\s*app-update\.mjs$/m);
 });
 
 test('README files document three-platform installs and first-launch warnings', async () => {

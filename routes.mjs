@@ -7,7 +7,14 @@ import { renderMarkdown, renderPlainText } from './markdown-renderer.mjs';
 import { dirInside, discoverTempHandoffs, expandWildcardPaths, fileInside, handoffTitle, heading, isAbsoluteInputPath, isTempHandoffFile, isWildcardPath, listProjectDocuments, listProjectKnowledge, MAX_WILDCARD_MATCHES, normalizeWildcardPattern, projectCatalog, readMarkdown, readTextDocument, resolveAuthorizedRoots, slash, tempHandoffPathFromId, within } from './catalog.mjs';
 import { isStandardGlobalSkillRoot, parseSkillFrontmatter, readSkillLock, resolveSkillRoot, skillCatalog, standardGlobalSkillRoot } from './skills.mjs';
 import { attachSkillStates, createUpstreamClient, fetchUpstreamSkillMarkdown, formatGitHubHttpError, upstreamSummary } from './skills-upstream.mjs';
+import { checkLatestRelease } from './app-update.mjs';
 import { demoProjectDir, demoProjectName, materializeDemoProject } from './demo-project.mjs';
+import {
+  attachTicketOverlay, clearTicketInProgress, defaultWorkStates, findTicket, normalizeTicketPath, pruneTicketOverlay,
+  resolveWorkState, sanitizeTicketNote, sanitizeWorkStateId, sanitizeWorkStates, setTicketInProgress,
+  TICKET_IN_PROGRESS, ticketRecord, ticketWorkState, updateTicketOverlay,
+} from './ticket-overlay.mjs';
+import { attachUnifiedTicketOverlays, readLocalCustomOverlays } from './ticket-overlay-protocol.mjs';
 import { getLocale, normalizeLocale, resolveLocale, t } from './public/i18n.mjs';
 
 /**
@@ -488,6 +495,57 @@ export function reorderProjects(projects, ids) {
   return ordered;
 }
 
+/**
+ * Mark one ticket in progress in the workbench-local overlay. The ticket is
+ * looked up in a fresh scan of its registered project: an unregistered
+ * project, an unreadable project, a missing ticket and a settled ticket
+ * (completed or cancelled) are each refused, so nothing is recorded that the
+ * next snapshot would clear again. Nothing is written into the project.
+ * Returns the recorded state.
+ */
+async function markTicketInProgress(overlayPath, config, input, locale) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error(t('backend.errors.invalidPayload', undefined, locale));
+  const projectId = typeof input.projectId === 'string' ? input.projectId.trim() : '';
+  const ticketPath = typeof input.path === 'string' ? normalizeTicketPath(input.path) : null;
+  if (!projectId || !ticketPath) throw new Error(t('backend.errors.ticketTargetRequired', undefined, locale));
+  if (input.note !== undefined && typeof input.note !== 'string') throw new Error(t('backend.errors.ticketNoteInvalid', undefined, locale));
+  if (input.state !== undefined && typeof input.state !== 'string') throw new Error(t('backend.errors.invalidPayload', undefined, locale));
+  const project = config.projects.find(item => item.id === projectId);
+  if (!project) throw new Error(t('backend.errors.projectNotFound', undefined, locale));
+  const catalog = await projectCatalog(project);
+  if (catalog.error) throw new Error(catalog.error);
+  const issue = findTicket(catalog, ticketPath);
+  if (!issue) throw new Error(t('backend.errors.ticketNotFound', undefined, locale));
+  if (issue.complete || issue.cancelled) throw new Error(t('backend.errors.ticketSettled', undefined, locale));
+  const note = input.note === undefined ? undefined : sanitizeTicketNote(input.note);
+  const hasCustomCatalog = Array.isArray(config.workStates) && config.workStates.length > 0;
+  const workStates = hasCustomCatalog ? sanitizeWorkStates(config.workStates, locale) : null;
+  const requestedState = input.state !== undefined ? sanitizeWorkStateId(input.state) : '';
+  if (input.state !== undefined && !requestedState) throw new Error(t('backend.errors.invalidPayload', undefined, locale));
+  let state;
+  let label;
+  let tone;
+  if (requestedState) {
+    state = requestedState;
+    const resolved = resolveWorkState(requestedState, workStates, null, locale);
+    if (requestedState !== TICKET_IN_PROGRESS || hasCustomCatalog) {
+      label = resolved.label;
+      tone = resolved.tone;
+    }
+  } else if (hasCustomCatalog) {
+    const first = workStates[0];
+    if (first && first.id !== TICKET_IN_PROGRESS) {
+      state = first.id;
+      label = first.label;
+      tone = first.tone;
+    }
+  }
+  const store = await updateTicketOverlay(overlayPath, current =>
+    setTicketInProgress(current, { projectId, path: ticketPath, state, label, tone, note }));
+  const record = ticketRecord(store, { projectId, path: ticketPath });
+  return record ? ticketWorkState(record) : null;
+}
+
 function handoffKey(file) {
   const resolved = path.resolve(String(file ?? ''));
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
@@ -587,8 +645,10 @@ const assets = {
   '/icons.mjs': ['icons.mjs', 'text/javascript'],
   '/locales/en.mjs': ['locales/en.mjs', 'text/javascript'],
   '/locales/zh-CN.mjs': ['locales/zh-CN.mjs', 'text/javascript'],
+  '/overlays.mjs': ['overlays.mjs', 'text/javascript'],
   '/search.mjs': ['search.mjs', 'text/javascript'],
   '/style.css': ['style.css', 'text/css'],
+  '/update-dialog.mjs': ['update-dialog.mjs', 'text/javascript'],
 };
 
 function parseJsonBody(contentType, rawBody, locale) {
@@ -606,6 +666,7 @@ function parseJsonBody(contentType, rawBody, locale) {
  * Create a transport-agnostic request handler shared by the HTTP server and the desktop protocol.
  * The handler receives { method, pathname, searchParams, contentType, rawBody, acceptLanguage } and returns
  * { status, headers, body } without touching Node's request/response objects.
+ * `ticketOverlayPath` names the workbench-local in-progress overlay file; by default it sits next to the config.
  */
 export function createRouter({
   configPath,
@@ -618,13 +679,18 @@ export function createRouter({
   assetRoot = defaultAssetRoot,
   handoffDir = os.tmpdir(),
   demoRoot,
+  ticketOverlayPath,
+  localOverlaysDir,
   upstreamClient,
+  checkAppUpdate,
   fetchImpl = (...args) => fetch(...args),
   getDefaultLocale,
   onCatalog,
 } = {}) {
   if (!configPath) throw new Error('createRouter requires configPath');
   const configOptions = { configPath, appRoot, defaultProjectsEnv };
+  const overlayPath = ticketOverlayPath ?? path.join(path.dirname(configPath), 'ticket-overlay.json');
+  const resolvedLocalOverlaysDir = localOverlaysDir ?? path.join(path.dirname(configPath), 'overlays');
   const resolvedDemoRoot = demoProjectDir({ configPath, demoRoot });
   const fallbackLocale = () => typeof getDefaultLocale === 'function' ? getDefaultLocale() : getDefaultLocale;
   const getUpstreamSnapshot = upstreamClient ?? createUpstreamClient();
@@ -673,13 +739,37 @@ export function createRouter({
         const config = await readConfig(configOptions);
         const [projects, handoffs] = await Promise.all([Promise.all(config.projects.map(projectCatalog)), getHandoffs(config, handoffDir)]);
         onCatalog?.(projects);
+        // Every snapshot reconciles the workbench-local overlay with what it
+        // found: records of finished, deleted or unregistered tickets are
+        // cleared here. An unreadable overlay never blocks browsing.
+        try {
+          attachTicketOverlay(projects, await updateTicketOverlay(overlayPath, store =>
+            pruneTicketOverlay(store, { registrations: config.projects, projects })));
+        } catch {}
+        const hasCustomWorkStates = Array.isArray(config.workStates) && config.workStates.length > 0;
+        const workStates = hasCustomWorkStates
+          ? sanitizeWorkStates(config.workStates, reqLocale)
+          : defaultWorkStates(reqLocale);
+        const localOverlaysByProject = new Map();
+        await Promise.all(projects.map(async project => {
+          if (!project || project.error) return;
+          try {
+            const loaded = await readLocalCustomOverlays(resolvedLocalOverlaysDir, project.id, project.features);
+            if (loaded) localOverlaysByProject.set(project.id, loaded);
+          } catch {}
+        }));
+        attachUnifiedTicketOverlays(projects, {
+          locale: reqLocale,
+          workStates: hasCustomWorkStates ? workStates : null,
+          localOverlaysByProject,
+        });
         for (const project of projects) for (const feature of project.features) {
           const contextFor = file => ({ project: project.id, file, root: project.root, allowedLinks: project.allowedLinks ?? null });
           for (const section of feature.mapSections) section.html = (await renderMarkdown(section.body, contextFor(feature.map.path), reqLocale)).html;
           for (const decision of feature.decisions) decision.html = (await renderMarkdown(decision.body, contextFor(decision.path), reqLocale)).html;
           for (const section of feature.spec?.sections ?? []) section.html = (await renderMarkdown(section.body, contextFor(feature.spec.path), reqLocale)).html;
         }
-        return json(200, { projects, handoffs, version: appVersion });
+        return json(200, { projects, handoffs, version: appVersion, workStates });
       }
       if (method === 'GET' && pathname === '/api/project-docs') {
         const config = await readConfig(configOptions);
@@ -798,6 +888,39 @@ export function createRouter({
           ok: true,
           skillRoot: resolvedSkillRoot.root,
           skillRootSource: resolvedSkillRoot.source,
+        });
+      }
+      if (method === 'GET' && pathname === '/api/app-update') {
+        const checker = checkAppUpdate ?? (opts => checkLatestRelease({ ...opts, fetchImpl }));
+        const result = await checker({
+          currentVersion: appVersion,
+          platform: process.platform,
+          arch: process.arch,
+          locale: reqLocale,
+        });
+        if (!result?.ok) {
+          return json(502, {
+            ok: false,
+            mode: 'browser',
+            error: result?.error || t('backend.upstream.unreachable', undefined, reqLocale),
+            currentVersion: result?.currentVersion ?? appVersion,
+            releaseUrl: result?.releaseUrl ?? 'https://github.com/lujian101/matt-deck/releases',
+            checkedAt: result?.checkedAt ?? new Date().toISOString(),
+          });
+        }
+        return json(200, {
+          ok: true,
+          mode: 'browser',
+          currentVersion: result.currentVersion ?? appVersion,
+          latestVersion: result.latestVersion ?? null,
+          tagName: result.tagName ?? null,
+          releaseName: result.releaseName ?? null,
+          publishedAt: result.publishedAt ?? null,
+          releaseUrl: result.releaseUrl,
+          updateAvailable: Boolean(result.updateAvailable),
+          notesHtml: result.notesHtml ?? '',
+          asset: result.asset ?? null,
+          checkedAt: result.checkedAt ?? new Date().toISOString(),
         });
       }
       if (method === 'GET' && pathname === '/api/skills/upstream-info') {
@@ -950,6 +1073,41 @@ export function createRouter({
         const list = input.kind === 'project' ? 'projects' : input.kind === 'handoff' ? 'handoffs' : null;
         if (!list) throw new Error(t('backend.errors.unknownRegistration', undefined, reqLocale));
         await changeConfig(config => { config[list] = config[list].filter(item => item.id !== input.id); }, configOptions);
+        return json(200, { ok: true });
+      }
+      // Workbench-local ticket state: both routes touch only the overlay file,
+      // never a registered project.
+      if (method === 'PUT' && pathname === '/api/ticket-in-progress') {
+        const input = parseJsonBody(contentType, rawBody, reqLocale);
+        reqLocale = requestLocale(input?.locale, acceptLanguage);
+        const config = await readConfig(configOptions);
+        const record = await markTicketInProgress(overlayPath, config, input, reqLocale);
+        return json(200, { ok: true, inProgress: record });
+      }
+      if (method === 'PUT' && pathname === '/api/work-states') {
+        const input = parseJsonBody(contentType, rawBody, reqLocale);
+        reqLocale = requestLocale(input?.locale, acceptLanguage);
+        if (!input || typeof input !== 'object' || Array.isArray(input)) {
+          throw new Error(t('backend.errors.invalidPayload', undefined, reqLocale));
+        }
+        if (input.reset === true) {
+          await changeConfig(config => { delete config.workStates; }, configOptions);
+          return json(200, { ok: true, workStates: defaultWorkStates(reqLocale) });
+        }
+        if (!Array.isArray(input.workStates) || !input.workStates.length) {
+          throw new Error(t('backend.errors.invalidPayload', undefined, reqLocale));
+        }
+        const cleaned = sanitizeWorkStates(input.workStates, reqLocale);
+        await changeConfig(config => { config.workStates = cleaned; }, configOptions);
+        return json(200, { ok: true, workStates: cleaned });
+      }
+      if (method === 'POST' && pathname === '/api/ticket-in-progress/clear') {
+        const input = parseJsonBody(contentType, rawBody, reqLocale);
+        reqLocale = requestLocale(input?.locale, acceptLanguage);
+        const projectId = input && typeof input.projectId === 'string' ? input.projectId.trim() : '';
+        const ticketPath = input && typeof input.path === 'string' ? normalizeTicketPath(input.path) : null;
+        if (!projectId || !ticketPath) throw new Error(t('backend.errors.ticketTargetRequired', undefined, reqLocale));
+        await updateTicketOverlay(overlayPath, store => clearTicketInProgress(store, { projectId, path: ticketPath }));
         return json(200, { ok: true });
       }
       if (method === 'GET' && assets[pathname]) {

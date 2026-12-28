@@ -91,7 +91,12 @@ Not sure which Mac chip you have? Open **Apple menu → About This Mac** and che
 
 ### 2.6 Upgrading and uninstalling
 
-- **Upgrading**: fully quit Matt Deck from the tray menu (**Quit / 退出**, not just closing the window) and run the new installer (or replace the app bundle / unpacked folder).
+- **In-app updates (recommended)**: packaged desktop builds check official GitHub Releases (`latest`) automatically after startup and every 24 hours (toggleable from the tray menu or update dialog). When a newer version is published, a subtle badge appears next to the version label in the sidebar footer without interrupting your work; clicking it (or **Check for updates…** in the tray) opens the release notes dialog where you can skip the version or download and verify the SHA-256 checksum (`SHA256SUMS.txt`).
+  - Windows NSIS installs launch the interactive NSIS wizard and quit the running instance after verification.
+  - Windows portable `.zip`, macOS `.dmg`, and Linux `.AppImage`/`.deb` builds verify SHA-256 and then open or reveal the downloaded package.
+  - Missing or mismatched checksums block automatic execution and link to the official GitHub Releases page.
+  - Browser mode (`npm start`) and desktop dev mode (`npm run desktop`) skip automatic checks; clicking the version label still checks release notes and opens the download page.
+- **Manual upgrading**: fully quit Matt Deck from the tray menu (**Quit / 退出**, not just closing the window) and run the new installer (or replace the app bundle / unpacked folder).
   - Overwriting the installation **preserves** your registered projects, window state, and desktop settings, because they live in the data directory outside the install folder.
   - Portable `.zip` users can extract the new archive to a new folder and run `MattDeck.exe` from it — the data directory is still shared and unchanged.
 - **Uninstalling**: uninstall via Windows Settings/Control Panel, remove `MattDeck.app` on macOS, or remove the `.deb` package (`sudo apt remove matt-deck`) on Linux. **Uninstalling does not delete your data directory** — remove it manually only if you also want to erase registrations and settings.
@@ -115,6 +120,7 @@ Files inside the data directory:
 | `deck.json` | Registered projects (`projects` array, including list order), authorized links, handoffs, and UI preferences. Written atomically. |
 | `window-state.json` | Last window bounds and maximized state. |
 | `desktop-settings.json` | Desktop preferences such as UI locale and debug-mode flag. |
+| `ticket-overlay.json` | Workbench-local "in progress" marks and one-line work notes of tickets (browser mode: `deck.local.ticket-overlay.json`). Never written into projects; records of finished, cancelled, deleted or unregistered tickets are cleared automatically on the next scan. |
 | `demo-project/` | Built-in demo project Markdown files generated on demand when you click **Load Demo Project**. |
 
 - **Reset registrations**: fully quit Matt Deck and delete `deck.json` (or move it elsewhere). The next launch starts from empty onboarding. Deleting the whole data directory also resets window state and settings.
@@ -240,5 +246,5 @@ npm test
 ## 5. Network access and write boundary summary
 
 - **No cloud accounts, no telemetry**: registered project Markdown files stay on your machine and are read locally.
-- **Outbound network calls**: only when you check skill upstream status/diffs against `mattpocock/skills` on GitHub (or load skill content from upstream), plus `npm`/Electron downloads during install and packaging. External `http(s)` links inside documents open in your OS default browser.
-- **Writes on disk**: Matt Deck writes its own config/data files (`deck.json` / `deck.local.json`, window state, desktop settings) and the demo project folder inside its own data directory. In desktop builds, ticket acceptance write-back is the sole write path into registered project files and is guarded by project registration, pending-acceptance status, expected content fingerprint, and real-path containment checks.
+- **Outbound network calls**: only when checking official GitHub Releases for app updates (and downloading/verifying an update you trigger), when checking skill upstream status/diffs against `mattpocock/skills` on GitHub (or loading skill content from upstream), plus `npm`/Electron downloads during install and packaging. External `http(s)` links inside documents open in your OS default browser.
+- **Writes on disk**: Matt Deck writes its own config/data files (`deck.json` / `deck.local.json`, window state, desktop settings, the ticket in-progress overlay) and the demo project folder inside its own data directory. In desktop builds, ticket acceptance write-back is the sole write path into registered project files and is guarded by project registration, pending-acceptance status, expected content fingerprint, and real-path containment checks.

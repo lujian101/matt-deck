@@ -1,4 +1,4 @@
-<!-- ruler-fingerprint: 2da00fe9 | source-updated: 2026-12-25 16:47 -->
+<!-- ruler-fingerprint: a8d206d6 | source-updated: 2026-12-26 12:19 -->
 
 # Matt Deck — Agent Guide
 
@@ -16,7 +16,7 @@ Matt Deck is a local-first, read-only-by-default developer workbench for project
 
 ### Layout
 
-- Root modules: `server.mjs` (HTTP adapter), `routes.mjs` (transport-agnostic router and static asset whitelist), `catalog.mjs` (scanning/parsing), `skills.mjs` and `skills-upstream.mjs` (skills metadata and upstream status), `markdown-renderer.mjs`, `query.mjs`, `ticket-assessment.mjs`, `demo-project.mjs`.
+- Root modules: `server.mjs` (HTTP adapter), `routes.mjs` (transport-agnostic router and static asset whitelist), `catalog.mjs` (scanning/parsing), `skills.mjs` and `skills-upstream.mjs` (skills metadata and upstream status), `markdown-renderer.mjs`, `query.mjs`, `ticket-assessment.mjs`, `ticket-overlay.mjs` (workbench-local in-progress ticket state), `demo-project.mjs`.
 - `desktop/`: Electron main process, custom protocol, store, tray, watcher, trusted IPC and external actions (`preload.cjs` bridge).
 - `public/`: frontend views, styles, locales, and icons (`icons.mjs`).
 - `scripts/`, `test/`: packaging/startup scripts and `node --test` suites.
@@ -49,11 +49,11 @@ Run both `npm run check` and `npm test` before considering any change done.
 ### Whitelist and packaging linkage
 - **New static file in `public/`**: register it in the `assets` whitelist in `routes.mjs` (otherwise requests return `404`).
 - **New `.mjs` / `.js` / `.cjs` runtime or script file**: add it to `scripts.check` in `package.json` so `npm run check` covers it.
-- **New runtime module in the repository root**: also list it in `files:` of `electron-builder.yml` (`public/**` and `desktop/**` are already wildcarded).
+- **New runtime module in the repository root**: also list it in `files:` of `electron-builder.yml` (`public/**` and `desktop/**` are already wildcarded) and in `PUBLIC_ROOT_FILES` of `scripts/export-public.mjs`, since the public export is an explicit allow-list.
 - **Desktop external operations** (open folder, terminal, reveal file, open Markdown): go through `desktop/actions.mjs` allow-list checks.
 
 ### Read-only and security boundary
-- Registered project files are read-only by default. The only project write-back is human ticket acceptance in the desktop app via trusted main-window IPC (`desktop/acceptance.mjs`), which validates project registration, pending-acceptance state, expected content version, and real paths before updating ticket status.
+- Registered project files are read-only by default. The only project write-back is human ticket acceptance in the desktop app via trusted main-window IPC (`desktop/acceptance.mjs`), which validates project registration, pending-acceptance state, expected content version, and real paths before updating ticket status. The in-progress ticket overlay is workbench-local state and never writes into project files.
 - Keep privileged Node/Electron APIs in the `desktop/` main process. Renderer code reaches them only through `desktop/preload.cjs` and internal protocol routes, never direct Node imports.
 - Desktop uses custom protocol `app://matt` and opens no business HTTP port. Browser mode binds `127.0.0.1` only and validates `Host`/`Origin` — never expose it to a LAN or the public internet.
 - Keep user-facing strings in `public/locales/en.mjs` and `public/locales/zh-CN.mjs`; check UI layout changes in browser mode across wide/medium/narrow widths in light and dark themes with zero horizontal overflow or console/CSP errors.

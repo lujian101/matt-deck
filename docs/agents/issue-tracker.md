@@ -13,9 +13,9 @@
 
 `triage` 技能的动作在本项目按下列落点执行。写入票文件的取值必须取 [状态词配置](triage-labels.md) **右列「本地字段值」**——当前表内是英文角色串（`needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`）；左列中文（如「可实施」）只是展示名，写进票文件不会被工作台映射到规范角色。
 
-- **查待分流对象**：优先在工作台「收件箱与缺陷」页签查看，再按需读文件。输入面为三处：`.agentic-dev/inbox/` 下 `status: open` 的条目；`.scratch/*/issues/` 下**没有 `Status:` 行**的实施票（从未分流）；`status: needs-info` 且文件更新时间晚于最后一条分流评论的条目（报告者已补充，需重新评估）。`.agentic-dev/bugs/` 的缺陷走 `.agentic-dev/SCHEMA.md` 的闭环，**默认不进入 triage 队列**，除非维护者指名。
+- **查待分流对象**：Matt `triage` 技能的原生输入面是本地跟踪目录下的实施票（`.scratch/*/issues/` 中没有 `Status:` 行的票、`Status: needs-triage` 的票，以及 `Status: needs-info` 且文件更新时间晚于最后一条分流评论的票），拒收的增强类请求记入 `.out-of-scope/<概念>.md`。本项目 `agentic-dev` 模板附带的 `.agentic-dev/inbox/`（`status: open` 条目）仅作为可选的本地原始需求暂存入口，并非 Matt 技能原生要求；`.agentic-dev/bugs/` 的缺陷走 `.agentic-dev/SCHEMA.md` 的闭环，**默认不进入 triage 队列**，除非维护者指名。
 - **写状态（票）**：在本票文件 H1 之后的前 30 行写入 `**Status:** <状态词>` 行，与既有 `**Category:**` 字段并排；不新增外部标签。状态是分流结论的唯一落点，工作台依赖该行显示徽章。
-- **写状态（收件箱条目）**：改该条 frontmatter 的 `status:` 字段——信息不足写 `needs-info`，拒绝写 `wontfix`，转为实施票写 `converted` 并在正文链接票路径；工作台页签当前只列条目、不展示该字段，属于后续可视化增强范围。
+- **写状态（可选本地收件箱条目）**：若维护者显式对 `.agentic-dev/inbox/` 中的原始需求记录执行分流，改该条 frontmatter 的 `status:` 字段——信息不足写 `needs-info`，拒绝写 `wontfix`，转为实施票写 `converted` 并在正文链接票路径。
 - **发评论 / 分流记录**：本地没有评论系统，追加到文件末尾的 `## 评论` 段；每条以 `> *本评论由 AI 在分流过程中生成。*` 开头（对应技能要求的 AI 生成声明），并保留日期。不得改写既有正文与历史评论。
 - **关闭**：本地没有关闭操作。`wontfix` 仅作为状态写回文件，票与条目保留在原处；增强类拒绝另按技能约定记入 `.out-of-scope/<概念>.md`（首次使用时创建该目录，写入决定、理由与关联请求，并在评论中链接），缺陷拒绝不写该目录。
 - **PR 分流**：本项目未登记外部 PR 作为请求面，triage 的 PR 分支整体跳过；无关 PR 不进入队列。

@@ -1073,18 +1073,27 @@ describe('tray and autostart helpers', () => {
       onOpen: () => calls.push(['open']),
       onToggleAutostart: checked => calls.push(['autostart', checked]),
       onToggleCloseToTray: checked => calls.push(['closeToTray', checked]),
+      onCheckForUpdates: () => calls.push(['checkUpdates']),
+      onToggleAutoCheckUpdates: checked => calls.push(['autoCheckUpdates', checked]),
       onQuit: () => calls.push(['quit']),
     });
-    assert.deepEqual(template.map(item => item.label ?? item.type), ['打开工作台', '开机自动启动', '关闭窗口时最小化到托盘', '调试模式（允许 Agent 接管界面）', 'separator', '退出']);
+    assert.deepEqual(template.map(item => item.label ?? item.type), [
+      '打开工作台', '开机自动启动', '关闭窗口时最小化到托盘', '调试模式（允许 Agent 接管界面）',
+      'separator', '检查更新…', '自动检查更新', 'separator', '退出',
+    ]);
     assert.equal(template[1].type, 'checkbox');
     assert.equal(template[1].checked, true);
     assert.equal(template[2].type, 'checkbox');
     assert.equal(template[2].checked, true);
+    assert.equal(template[6].type, 'checkbox');
+    assert.equal(template[6].checked, true);
     template[0].click();
     template[1].click({ checked: false });
     template[2].click({ checked: false });
     template[5].click();
-    assert.deepEqual(calls, [['open'], ['autostart', false], ['closeToTray', false], ['quit']]);
+    template[6].click({ checked: false });
+    template[8].click();
+    assert.deepEqual(calls, [['open'], ['autostart', false], ['closeToTray', false], ['checkUpdates'], ['autoCheckUpdates', false], ['quit']]);
   });
 
   it('wires the debug toggle and only shows the pending hint while intent and session disagree', () => {
@@ -1104,7 +1113,10 @@ describe('tray and autostart helpers', () => {
     assert.deepEqual(calls, [['debug', true]]);
 
     const settled = buildTrayMenuTemplate({ platform: 'win32', openAtLogin: false, debugMode: true, debugPending: false });
-    assert.deepEqual(settled.map(item => item.label ?? item.type), ['打开工作台', '开机自动启动', '关闭窗口时最小化到托盘', '调试模式（允许 Agent 接管界面）', 'separator', '退出']);
+    assert.deepEqual(settled.map(item => item.label ?? item.type), [
+      '打开工作台', '开机自动启动', '关闭窗口时最小化到托盘', '调试模式（允许 Agent 接管界面）',
+      'separator', '检查更新…', '自动检查更新', 'separator', '退出',
+    ]);
   });
 
   it('offers close-to-tray on every platform, hides the login item toggle where it cannot work, and defaults closing safely', () => {
@@ -1123,12 +1135,15 @@ describe('tray and autostart helpers', () => {
       'Minimize to tray when the window is closed',
       'Debug mode (allow agents to control the UI)',
       'separator',
+      'Check for updates…',
+      'Automatically check for updates',
+      'separator',
       'Quit',
     ]);
     assert.equal(linux[1].type, 'checkbox');
     assert.equal(linux[1].checked, false, 'Linux starts with closing = quit because its trays are not guaranteed');
     linux[1].click({ checked: true });
-    linux[4].click();
+    linux[7].click();
     assert.deepEqual(calls, [['closeToTray', true], 'quit']);
 
     const mac = buildTrayMenuTemplate({ platform: 'darwin', locale: 'en', openAtLogin: true, closeToTray: true });
@@ -1137,6 +1152,9 @@ describe('tray and autostart helpers', () => {
       'Launch at login',
       'Minimize to tray when the window is closed',
       'Debug mode (allow agents to control the UI)',
+      'separator',
+      'Check for updates…',
+      'Automatically check for updates',
       'separator',
       'Quit',
     ]);
@@ -1176,17 +1194,29 @@ describe('tray and autostart helpers', () => {
       'Debug mode (allow agents to control the UI)',
       'Debug mode changes after restart',
       'separator',
+      'Check for updates…',
+      'Automatically check for updates',
+      'separator',
       'Quit',
     ]);
     enTray[0].click();
     enTray[1].click({ checked: false });
     enTray[2].click({ checked: false });
     enTray[3].click({ checked: true });
-    enTray[6].click();
+    enTray[9].click();
     assert.deepEqual(calls, ['open', ['autostart', false], ['closeToTray', false], ['debug', true], 'quit']);
 
     const zhTray = buildTrayMenuTemplate({ locale: 'zh-CN', platform: 'win32', openAtLogin: false });
-    assert.deepEqual(zhTray.map(item => item.label ?? item.type), ['打开工作台', '开机自动启动', '关闭窗口时最小化到托盘', '调试模式（允许 Agent 接管界面）', 'separator', '退出']);
+    assert.deepEqual(zhTray.map(item => item.label ?? item.type), [
+      '打开工作台', '开机自动启动', '关闭窗口时最小化到托盘', '调试模式（允许 Agent 接管界面）',
+      'separator', '检查更新…', '自动检查更新', 'separator', '退出',
+    ]);
+
+    const availableTray = buildTrayMenuTemplate({ locale: 'en', platform: 'win32', updateVersion: '0.2.0', updateStatus: 'available', autoCheckUpdates: false });
+    assert.equal(availableTray[5].label, 'Update available v0.2.0 (Download)');
+    assert.equal(availableTray[6].checked, false);
+    const downloadedTray = buildTrayMenuTemplate({ locale: 'zh-CN', platform: 'win32', updateVersion: '0.2.0', updateStatus: 'downloaded' });
+    assert.equal(downloadedTray[5].label, '安装更新 v0.2.0');
 
     const enApp = buildAppMenuTemplate({ locale: 'en', packaged: false, platform: 'win32' });
     assert.deepEqual(enApp.map(item => item.label), ['File', 'Edit', 'View']);
@@ -1286,6 +1316,14 @@ describe('desktop settings store', () => {
     await saveDesktopSettings(file, { debugMode: false, closeToTray: true });
     assert.deepEqual(await loadDesktopSettings(file), { debugMode: false, closeToTray: true });
     await fs.writeFile(file, '{"debugMode": false, "closeToTray": "yes"}', 'utf8');
+    assert.deepEqual(await loadDesktopSettings(file), { debugMode: false });
+  });
+
+  it('normalizes autoCheckUpdates and skippedUpdateVersion without polluting defaults', async () => {
+    const file = desktopSettingsPathFor(await makeTempDir());
+    await saveDesktopSettings(file, { debugMode: false, autoCheckUpdates: false, skippedUpdateVersion: '0.2.0' });
+    assert.deepEqual(await loadDesktopSettings(file), { debugMode: false, autoCheckUpdates: false, skippedUpdateVersion: '0.2.0' });
+    await fs.writeFile(file, '{"debugMode": false, "autoCheckUpdates": "no", "skippedUpdateVersion": "   "}', 'utf8');
     assert.deepEqual(await loadDesktopSettings(file), { debugMode: false });
   });
 });

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readTicketAssessment } from './ticket-assessment.mjs';
+import { readFeatureCustomOverlays } from './ticket-overlay-protocol.mjs';
 
 const markdownFile = /\.md$/i;
 export const SAFE_TEXT_EXTENSIONS = new Set([
@@ -66,6 +67,7 @@ const ENTRY_RULE_FILES = Object.freeze(['AGENTS.md', 'CLAUDE.md']);
 // Default candidate directories for side-channel docs (probed after project.dirs and issue-tracker.md).
 export const DEFAULT_INBOX_DIRS = Object.freeze(['.agentic-dev/inbox', 'inbox', 'docs/inbox']);
 export const DEFAULT_BUGS_DIRS = Object.freeze(['.agentic-dev/bugs', 'bugs', 'docs/bugs']);
+export const DEFAULT_OUT_OF_SCOPE_DIR = '.out-of-scope';
 export const DEFAULT_TASKS_DIRS = Object.freeze(['.agentic-dev/tasks', 'tasks', 'docs/tasks']);
 const TASK_BOARD_FILENAMES = Object.freeze(['_taskboard.md', 'taskboard.md', 'TASKS.md']);
 export const DEFAULT_KNOWLEDGE_DIRS = Object.freeze([
@@ -2079,6 +2081,7 @@ async function feature(root, relDir, sourceRoot, statusMap, boundary = null) {
     .map(section => ({ ...section, path: map.path })), ...specSections.filter(section => /^(实施决策|实现决策|implementation decisions)\s*$/i.test(section.title))
     .map(section => ({ ...section, path: spec.path }))];
   const assessment = spec ? await readTicketAssessment(root, relDir, issues, MAX_DOC_BYTES, boundary) : undefined;
+  const customOverlays = await readFeatureCustomOverlays(root, relDir, issues, MAX_DOC_BYTES, boundary);
   return {
     id: relDir, sourceRoot,
     // 功能类型：both = 规格＋地图，map = 纯探索地图，spec = 纯规格；纯票据目录无 kind 可判时为 null。
@@ -2086,6 +2089,7 @@ async function feature(root, relDir, sourceRoot, statusMap, boundary = null) {
     name: map?.name ?? spec?.name ?? issues[0].name, spec, map, issues, current,
     mapSections, decisions,
     ...(assessment ? { assessment } : {}),
+    ...(customOverlays ? { customOverlays } : {}),
     mtime: Math.max(spec?.mtime ?? 0, map?.mtime ?? 0, ...issues.map(issue => issue.mtime)),
   };
 }
@@ -2254,40 +2258,91 @@ async function resolveProjectDirs(root, project, declaredDirs = null, boundary =
 
 /**
  * Scan a resolved inbox or bugs directory for Markdown records within the
- * project's path boundary.
+ * project's path boundary. When `recursive` is true, subdirectories up to
+ * depth 3 are walked while skipping dot-directories, `archive`/`_archive`
+ * (case-insensitive), and `README.md` explanation pages (case-insensitive).
  */
-async function scanTriageDir(root, dirRel, { withStatus = false } = {}, boundary = null) {
+async function scanTriageDir(root, dirRel, { withStatus = false, recursive = false } = {}, boundary = null) {
   if (!dirRel) return [];
+  const maxDepth = 3;
   let info;
   try {
     info = await dirInside(root, dirRel, { boundary });
   } catch {
     return [];
   }
+  const visited = new Set([pathKey(info.canonical)]);
+  const records = [];
+
+  async function walk(currentInfo, depth) {
+    const dirEntries = await entries(currentInfo.canonical);
+    const items = await Promise.all(
+      dirEntries
+        .filter(entry => (entry.isFile() || entry.isSymbolicLink())
+          && markdownFile.test(entry.name)
+          && !(recursive && entry.name.toLowerCase() === 'readme.md'))
+        .map(async entry => {
+          const relative = currentInfo.relative === '.' ? entry.name : currentInfo.relative + '/' + entry.name;
+          try {
+            const file = await fileInside(root, relative, { boundary });
+            const [content, stat] = await Promise.all([readMarkdown(file), fs.stat(file)]);
+            const record = {
+              title: heading(content, path.basename(entry.name, '.md')),
+              path: slash(relative),
+              mtime: stat.mtimeMs,
+            };
+            if (withStatus) record.status = extractBugStatus(content);
+            return record;
+          } catch {
+            return null;
+          }
+        }),
+    );
+    for (const item of items) {
+      if (item) records.push(item);
+    }
+    if (!recursive || depth >= maxDepth) return;
+    for (const entry of dirEntries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const lower = entry.name.toLowerCase();
+      if (entry.name.startsWith('.') || lower === 'archive' || lower === '_archive') continue;
+      const childRel = currentInfo.relative === '.' ? entry.name : currentInfo.relative + '/' + entry.name;
+      let childInfo;
+      try {
+        childInfo = await dirInside(root, childRel, { boundary });
+      } catch {
+        continue;
+      }
+      const key = pathKey(childInfo.canonical);
+      if (visited.has(key)) continue;
+      visited.add(key);
+      await walk(childInfo, depth + 1);
+    }
+  }
+
+  await walk(info, 0);
+  return records.sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path, 'en', { numeric: true }));
+}
+
+/**
+ * Scan the Matt triage `.out-of-scope/` archive for rejected enhancement
+ * concept documents within the project's path boundary. Skips README.md.
+ */
+async function scanOutOfScope(root, boundary = null) {
+  let info;
+  try {
+    info = await dirInside(root, DEFAULT_OUT_OF_SCOPE_DIR, { boundary });
+  } catch {
+    return [];
+  }
   const dirEntries = await entries(info.canonical);
-  const items = await Promise.all(
-    dirEntries
-      .filter(entry => (entry.isFile() || entry.isSymbolicLink()) && markdownFile.test(entry.name))
-      .map(async entry => {
-        const relative = info.relative === '.' ? entry.name : info.relative + '/' + entry.name;
-        try {
-          const file = await fileInside(root, relative, { boundary });
-          const [content, stat] = await Promise.all([readMarkdown(file), fs.stat(file)]);
-          const record = {
-            title: heading(content, path.basename(entry.name, '.md')),
-            path: slash(relative),
-            mtime: stat.mtimeMs,
-          };
-          if (withStatus) record.status = extractBugStatus(content);
-          return record;
-        } catch {
-          return null;
-        }
-      }),
-  );
-  return items
-    .filter(Boolean)
-    .sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path, 'en', { numeric: true }));
+  const paths = dirEntries
+    .filter(entry => (entry.isFile() || entry.isSymbolicLink())
+      && markdownFile.test(entry.name)
+      && entry.name.toLowerCase() !== 'readme.md')
+    .map(entry => (info.relative === '.' ? entry.name : info.relative + '/' + entry.name))
+    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+  return (await Promise.all(paths.map(rel => document(root, rel, boundary)))).filter(Boolean);
 }
 
 /**
@@ -2527,12 +2582,13 @@ export async function projectCatalog(project) {
       ...registeredDocuments,
     ].map(item => slash(String(item ?? '').trim()).replace(/^\.\//, '')).filter(Boolean);
 
-    const [otherList, inbox, bugs, taskBoardDoc, progressCensus, knowledgeEntries] = await Promise.all([
+    const [otherList, inbox, bugs, outOfScope, taskBoardDoc, progressCensus, knowledgeEntries] = await Promise.all([
       Promise.all([...new Set(otherCandidates)].map(relative =>
         glossarySet.has(relative) ? glossaryDocument(project.root, relative, boundary) : document(project.root, relative, boundary),
       )).then(list => list.filter(Boolean)),
-      scanTriageDir(project.root, resolvedDirs.inbox, {}, boundary),
+      scanTriageDir(project.root, resolvedDirs.inbox, { recursive: true }, boundary),
       scanTriageDir(project.root, resolvedDirs.bugs, { withStatus: true }, boundary),
+      scanOutOfScope(project.root, boundary),
       resolvedDirs.taskBoard ? readOptionalDoc(project.root, resolvedDirs.taskBoard, boundary) : null,
       listProgressFiles(project.root, resolvedDirs.tasks, boundary),
       // The census stays shallow: direct children counted per resolved source directory, no file bodies.
@@ -2598,7 +2654,7 @@ export async function projectCatalog(project) {
       ? { tickets: researchTickets, knowledgeCount, logCount }
       : null;
     return {
-      ...project, features, adrs, other, inbox, bugs, configCheck, resolvedDirs,
+      ...project, features, adrs, outOfScope, other, inbox, bugs, configCheck, resolvedDirs,
       ...(taskBoard ? { taskBoard } : {}),
       ...(progressFiles.length ? { progressFiles } : {}),
       // The glossary field exists only when at least one language file does, so its presence is the tab's display condition.
@@ -2610,6 +2666,7 @@ export async function projectCatalog(project) {
       ...project,
       features: [],
       adrs: [],
+      outOfScope: [],
       other: [],
       inbox: [],
       bugs: [],

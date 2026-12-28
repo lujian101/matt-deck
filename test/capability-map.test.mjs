@@ -294,7 +294,8 @@ test('delegation node is visualized and lit by the task rows of a recognised tas
   // The node left the planned group, where only the automation workflow remains.
   assert.equal(coverage.summary.plannedCount, 1);
   assert.deepEqual(coverage.nodes.filter(item => item.supportStatus === 'planned').map(item => item.id), ['loop-me']);
-  assert.equal(coverage.summary.visualizedCount, 12);
+  assert.equal(coverage.summary.visualizedCount, 13);
+  assert.equal(coverage.summary.partialCount, 0);
   assert.equal(coverage.summary.supportedCount, coverage.summary.visualizedCount + coverage.summary.partialCount);
 });
 
@@ -525,4 +526,50 @@ test('routes.mjs serves /capability-map.mjs with 200 and text/javascript', async
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }
+});
+
+test('triage node is visualized and lit by native .out-of-scope archives or explicit triage ticket statuses without inbox/bugs', () => {
+  setLocale('zh-CN');
+  const node = getCapabilityNodes('zh-CN').find(item => item.id === 'triage');
+  assert.equal(node.supportStatus, 'visualized');
+  assert.ok(node.supportLabel.includes('.out-of-scope/'));
+
+  const coverage = computeCapabilityCoverage({
+    projects: [
+      {
+        id: 'native-oos',
+        name: '原生超范围项目',
+        features: [],
+        adrs: [],
+        other: [],
+        inbox: [],
+        bugs: [],
+        outOfScope: [{ path: '.out-of-scope/custom-protocol.md', name: '自定义协议硬编码' }],
+      },
+      {
+        id: 'native-ticket-triage',
+        name: '原生分流票项目',
+        features: [
+          {
+            id: 'feat-1',
+            issues: [
+              { id: '1', status: 'needs-triage' },
+              { id: '2', status: 'ready-for-agent' },
+            ],
+          },
+        ],
+        adrs: [],
+        other: [],
+        inbox: [],
+        bugs: [],
+        outOfScope: [],
+      },
+    ],
+    skills: [],
+    handoffs: [],
+  });
+  const triage = coverage.byId.get('triage');
+  assert.equal(triage.litCount, 2);
+  assert.equal(triage.artifactCount, 2);
+  assert.deepEqual(triage.litProjects.map(p => p.id), ['native-oos', 'native-ticket-triage']);
 });

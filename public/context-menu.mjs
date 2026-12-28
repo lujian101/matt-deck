@@ -185,6 +185,8 @@ export function buildDocMenuItems({
   kind = '',
   issueKind = '',
   mapPath = '',
+  issue = null,
+  workStates = null,
   hasCheckPrompt = false,
   isDesktop = false,
 } = {}) {
@@ -218,6 +220,18 @@ export function buildDocMenuItems({
     }
   }
 
+  // Workbench-local "in progress" state of a ticket. `issue` is the catalog
+  // record the menu was opened on: an open unmarked ticket can be marked, a
+  // marked one can have its note edited or be cleared, and a settled
+  // (completed or cancelled) ticket offers none of these, because nothing
+  // would survive the next snapshot. Without a record (a ticket the current
+  // snapshot no longer knows) nothing is offered.
+  const workItems = buildTicketWorkItems({ project, rel, kind: resolvedKind, issue, workStates });
+  if (workItems.length) {
+    items.push({ type: 'separator' });
+    items.push(...workItems);
+  }
+
   if (isDesktop) {
     items.push(
       { type: 'separator' },
@@ -226,6 +240,53 @@ export function buildDocMenuItems({
     );
   }
 
+  return items;
+}
+
+/**
+ * Menu items for the local work state of one ticket (see `buildDocMenuItems`).
+ * The same items serve ticket cards and graph nodes: both carry the ticket's
+ * project and relative path. When only the default single "in progress" state
+ * is configured, keeps the classic one-click menu wording; when multiple custom
+ * states exist, lists flat switch actions without nested submenus.
+ */
+export function buildTicketWorkItems({ project, rel, kind = 'issue', issue = null, workStates = null } = {}) {
+  if (!project || !rel || kind !== 'issue' || !issue) return [];
+  const target = { projectId: project.id, path: rel };
+  if (issue.complete || issue.cancelled) return [];
+  const states = Array.isArray(workStates) && workStates.length ? workStates : null;
+  const isDefaultSingle = !states || (states.length === 1 && states[0]?.id === 'in-progress');
+  if (isDefaultSingle) {
+    if (issue.inProgress) {
+      return [
+        { id: 'ticket-work-note', label: t('contextMenu.editWorkNote'), icon: 'pencil', action: 'ticket-work-note', payload: target },
+        { id: 'ticket-work-clear', label: t('contextMenu.clearInProgress'), icon: 'circle-slash', action: 'ticket-work-clear', payload: target },
+      ];
+    }
+    return [
+      { id: 'ticket-work-set', label: t('contextMenu.markInProgress'), icon: 'circle-play', action: 'ticket-work-set', payload: target },
+    ];
+  }
+
+  const currentId = issue.inProgress?.state || '';
+  const items = [];
+  for (const state of states) {
+    if (!state?.id || !state?.label) continue;
+    if (issue.inProgress && state.id === currentId) continue;
+    items.push({
+      id: 'ticket-work-set-' + state.id,
+      label: t('contextMenu.setWorkState', { state: state.label }),
+      icon: 'circle-play',
+      action: 'ticket-work-set',
+      payload: { ...target, state: state.id },
+    });
+  }
+  if (issue.inProgress) {
+    items.push(
+      { id: 'ticket-work-note', label: t('contextMenu.editWorkNote'), icon: 'pencil', action: 'ticket-work-note', payload: target },
+      { id: 'ticket-work-clear', label: t('contextMenu.clearWorkState'), icon: 'circle-slash', action: 'ticket-work-clear', payload: target },
+    );
+  }
   return items;
 }
 

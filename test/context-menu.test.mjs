@@ -14,7 +14,8 @@ import {
   toProjectRelativeDir,
 } from '../public/context-menu.mjs';
 import { projectPage } from '../public/app.js';
-import { getLocale, setLocale } from '../public/i18n.mjs';
+import { hasIcon } from '../public/icons.mjs';
+import { getLocale, setLocale, t } from '../public/i18n.mjs';
 import { createRouter } from '../routes.mjs';
 
 const tempDirs = [];
@@ -337,6 +338,75 @@ describe('project ordering menu items', () => {
       assert.notEqual(items.at(-1).type, 'separator', 'menu never ends with a separator');
       assert.equal(items.find(item => item.action === 'move-project-top')?.label, '置顶此项目（移到最前）');
       assert.equal(items.find(item => item.action === 'sort-projects-name')?.label, '按名称排列全部项目');
+    }
+  });
+});
+
+describe('ticket in-progress menu items', () => {
+  const project = { id: 'p3', name: '丙项目', root: 'D:/Projects/p3' };
+  const rel = '.scratch/demo/issues/01-first.md';
+  const marked = { state: 'in-progress', note: 'ZCode 会话', updatedAt: '2026-12-26T04:00:00.000Z', source: 'manual' };
+  const workItems = (issue, options = {}) => buildDocMenuItems({ project, relPath: rel, kind: 'issue', issue, ...options })
+    .filter(item => String(item.action ?? '').startsWith('ticket-work-'));
+
+  it('offers marking an open ticket, and editing the note or clearing a marked one, for implementation and exploration tickets alike', () => {
+    const target = { projectId: 'p3', path: rel };
+    for (const kind of ['implementation', 'exploration']) {
+      assert.deepEqual(workItems({ kind }).map(item => [item.id, item.label, item.action, item.payload]), [
+        ['ticket-work-set', '标记为开发中', 'ticket-work-set', target],
+      ]);
+      assert.deepEqual(workItems({ kind, inProgress: marked }).map(item => [item.id, item.label, item.action, item.payload]), [
+        ['ticket-work-note', '编辑开发备注', 'ticket-work-note', target],
+        ['ticket-work-clear', '取消开发中', 'ticket-work-clear', target],
+      ]);
+      // A ticket waiting for human acceptance is still open: it keeps the toggle.
+      const waiting = { kind, status: 'awaiting-human-acceptance', acceptance: true, requiresHumanAcceptance: true };
+      assert.deepEqual(workItems(waiting).map(item => item.action), ['ticket-work-set']);
+      assert.deepEqual(workItems({ ...waiting, inProgress: marked }).map(item => item.action), ['ticket-work-note', 'ticket-work-clear']);
+    }
+  });
+
+  it('offers neither item on settled tickets, on other documents or without a ticket record', () => {
+    assert.deepEqual(workItems({ complete: true }), []);
+    assert.deepEqual(workItems({ cancelled: true }), []);
+    assert.deepEqual(workItems({ complete: true, inProgress: marked }), []);
+    assert.deepEqual(workItems(null), []);
+    const issue = { complete: false, cancelled: false };
+    for (const doc of [
+      { relPath: '.scratch/demo/spec.md', kind: 'spec' },
+      { relPath: '.scratch/demo/map.md', kind: 'map' },
+      { relPath: '.agentic-dev/bugs/BUG-1.md', kind: 'bug' },
+      { relPath: 'README.md' },
+    ]) {
+      assert.deepEqual(
+        buildDocMenuItems({ project, issue, ...doc }).filter(item => String(item.action ?? '').startsWith('ticket-work-')),
+        [],
+        doc.relPath,
+      );
+    }
+  });
+
+  it('places the toggle in its own group after the skill commands with registered icons, in both languages', () => {
+    const open = { complete: false, cancelled: false };
+    const items = buildDocMenuItems({ project, relPath: rel, kind: 'issue', issue: open, hasCheckPrompt: true, isDesktop: true });
+    assert.deepEqual(items.map(item => item.id ?? item.type), [
+      'path', 'copy-rel', 'copy-abs', 'separator', 'cmd-implement', 'copy-check', 'separator', 'ticket-work-set', 'separator', 'reveal-file', 'open-file',
+    ]);
+    const web = buildDocMenuItems({ project, relPath: rel, kind: 'issue', issue: { ...open, inProgress: marked } });
+    assert.deepEqual(web.slice(-2).map(item => item.action), ['ticket-work-note', 'ticket-work-clear'], 'a marked ticket offers the note editor before the clearing');
+    assert.equal(web.at(-1).action, 'ticket-work-clear', 'the group also ends the menu when no desktop actions follow');
+    for (const item of [...items, ...web]) {
+      if (item.icon) assert.equal(hasIcon(item.icon), true, item.id + ' uses a registered icon');
+    }
+
+    const previous = getLocale();
+    try {
+      setLocale('en');
+      assert.deepEqual(workItems(open).map(item => item.label), ['Mark as in progress']);
+      assert.deepEqual(workItems({ ...open, inProgress: marked }).map(item => item.label), ['Edit work note', 'Clear in progress']);
+      assert.equal(t('ticketInProgress.badge', undefined, 'en'), 'In progress');
+    } finally {
+      setLocale(previous);
     }
   });
 });

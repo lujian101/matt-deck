@@ -17,6 +17,7 @@ const PUBLIC_ROOT_FILES = Object.freeze([
   'CONTRIBUTING.md',
   'GLOSSARY.md',
   'LICENSE',
+  'app-update.mjs',
   'catalog.mjs',
   'demo-project.mjs',
   'electron-builder.yml',
@@ -31,6 +32,8 @@ const PUBLIC_ROOT_FILES = Object.freeze([
   'skills.mjs',
   'start-matt-deck.bat',
   'ticket-assessment.mjs',
+  'ticket-overlay.mjs',
+  'ticket-overlay-protocol.mjs',
 ]);
 
 // Only the three tracked icon assets are exported from build/, never local seed or build metadata.

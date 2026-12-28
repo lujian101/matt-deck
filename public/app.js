@@ -28,9 +28,6 @@ import {
   DETAIL_TYPES,
   DOCK_DEFAULT_WIDTH,
   DOCK_WIDE_QUERY,
-  assessmentStarsLabel,
-  assessmentStarsMarkup,
-  assessmentRiskMarkup,
   bugDetailMarkup,
   bugStatusMeta,
   clampDockWidth,
@@ -42,11 +39,14 @@ import {
   dockCollapsedMarkup,
   dockEmptyMarkup,
   dockHeaderMarkup,
+  dockInteractiveMarkup,
+  dockOverlaySectionsMarkup,
   dockResizeHandleMarkup,
   dockTypeBadge,
   dockWidthLimit,
   encodeDetailSegment,
   inboxDetailMarkup,
+  inProgressBadge,
   issueDetailMarkup,
   isRecordDetailType,
   issueTypeBadge,
@@ -56,9 +56,9 @@ import {
   resolveSearchTarget,
   skillDocDetailMarkup,
   skillNodeDetailMarkup,
-  ticketAssessmentDetailMarkup,
   writeDockPrefs,
   writeGraphCollapsed,
+  workStateSignature,
 } from './dock.mjs';
 import {
   clampZoom,
@@ -89,6 +89,21 @@ import {
   toggleLocale,
 } from './i18n.mjs';
 import {
+  OVERLAY_MAX_WORK_STATES,
+  customOverlayGuideDialogMarkup,
+  isOverlayLayerEnabled,
+  overlayActiveMarkup,
+  overlayBadgesMarkup,
+  overlayDiagnosticsMarkup,
+  overlayMenuMarkup,
+  projectOverlayLayers,
+  readOverlayPrefs,
+  resolveIssueOverlays,
+  workStateRowMarkup,
+  workStatesDialogMarkup,
+  writeOverlayPrefs,
+} from './overlays.mjs';
+import {
   DEFAULT_STATUSES,
   buildSearchIndex,
   esc,
@@ -99,6 +114,10 @@ import {
   searchShortcutLabel,
   shouldHandleSearchShortcut,
 } from './search.mjs';
+import {
+  formatVersionTrigger,
+  renderUpdateDialogMarkup,
+} from './update-dialog.mjs';
 
 const hasDom = typeof document !== 'undefined';
 const desktop = typeof globalThis !== 'undefined' ? globalThis.matt : undefined;
@@ -120,7 +139,6 @@ const state = {
   humanOpen: false,
   issueFilter: 'all',
   issueQuery: '',
-  assessmentFilters: {},
   decisionFilter: 'all',
   // Status the 任务进度 tab is narrowed to (`all` or a task status) and the task rows whose note is expanded.
   taskFilter: 'all',
@@ -151,6 +169,7 @@ const state = {
   selectedCapabilityId: '',
   version: '',
   buildStamp: '',
+  update: null,
   theme: hasDom ? (localStorage.getItem('matt-theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')) : 'dark',
   locale: resolveLocale({
     preferred: hasDom ? localStorage.getItem(LOCALE_STORAGE_KEY) : getLocale(),
@@ -158,7 +177,9 @@ const state = {
   }),
   dock: readDockPrefs(hasDom ? localStorage : undefined),
   dockGraphCollapsed: hasDom ? readGraphCollapsed(localStorage) : false,
-  showAssessment: readAssessmentPreference(hasDom ? localStorage : undefined),
+  overlayPrefs: readOverlayPrefs(hasDom ? localStorage : undefined),
+  overlayMenuOpen: false,
+  workStates: [],
   dockAnchor: '',
   revealSelected: false,
 };
@@ -308,6 +329,112 @@ async function api(url, options = {}) {
 }
 
 const mutate = (endpoint, body) => api('/api/' + endpoint, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+
+function resolveClientWorkState(workState) {
+  const id = String(workState?.state || 'in-progress');
+  const states = Array.isArray(state.workStates) ? state.workStates : [];
+  const matched = states.find(item => item?.id === id);
+  if (matched) return { id: matched.id, label: matched.label, tone: matched.tone || 'accent', deleted: false };
+  const label = String(workState?.label || '').trim() || t('ticketInProgress.badge');
+  const deleted = states.length > 0 && id !== 'in-progress';
+  const tone = deleted ? 'neutral' : (workState?.tone || 'accent');
+  return { id, label, tone, deleted };
+}
+
+// Apply a work state the API just confirmed to the loaded ticket record.
+function applyTicketWorkState(projectId, ticketPath, workState) {
+  const project = state.projects.find(item => item.id === projectId);
+  const issue = project && findDockRecord(project, { type: 'issue', path: ticketPath })?.record;
+  if (!issue) return;
+  if (workState) {
+    issue.inProgress = workState;
+    const resolved = resolveClientWorkState(workState);
+    const note = String(workState.note ?? '').trim();
+    const label = resolved.label;
+    const tone = resolved.tone;
+    const updatedAt = String(workState.updatedAt ?? '');
+    const tooltipLines = [];
+    if (note) tooltipLines.push(note);
+    if (updatedAt) tooltipLines.push(t('ticketInProgress.updatedAt', { time: formatDateTime(updatedAt) }));
+    issue.overlays = {
+      ...(issue.overlays ?? {}),
+      'in-progress': {
+        active: { label, tone, ...(note ? { tooltip: note } : {}) },
+        ...(tooltipLines.length ? { tooltipLines } : {}),
+        dockInteractive: {
+          kind: 'in-progress',
+          active: true,
+          stateId: resolved.id,
+          ...(resolved.deleted ? { deleted: true } : {}),
+          label,
+          tone,
+          note,
+          updatedAt,
+          maxLength: 200,
+        },
+      },
+    };
+  } else {
+    delete issue.inProgress;
+    if (issue.overlays) {
+      const { 'in-progress': omitted, ...rest } = issue.overlays;
+      if (Object.keys(rest).length) issue.overlays = rest;
+      else delete issue.overlays;
+    }
+  }
+}
+
+// Follow-up of a confirmed work-state change: the loaded ticket takes the new
+// state at once, so cards, graph nodes and the dock bar follow without waiting
+// for the next snapshot; a quiet refresh then reconciles the whole deck with
+// the server, automatic cleanup included.
+function settleTicketWork(projectId, ticketPath, workState, message) {
+  applyTicketWorkState(projectId, ticketPath, workState);
+  paint();
+  void refresher.trigger();
+  toast(message);
+}
+
+// Both calls below touch only the workbench-local overlay, never a project. A
+// refused request (a settled ticket, an unreadable project) is reported and
+// changes nothing; each resolves to true when the server took the change.
+
+// Mark a ticket with a local work state, or save its one-line work note when `note` is given.
+async function setTicketWork(projectId, ticketPath, note = undefined, stateId = undefined) {
+  try {
+    const result = await api('/api/ticket-in-progress', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectId,
+        path: ticketPath,
+        ...(note !== undefined ? { note } : {}),
+        ...(stateId ? { state: stateId } : {}),
+      }),
+    });
+    settleTicketWork(projectId, ticketPath, result.inProgress, note !== undefined ? t('ticketInProgress.noteSaved') : t('ticketInProgress.marked'));
+    return true;
+  } catch (error) {
+    toast(error.message);
+    return false;
+  }
+}
+
+// Clear the mark of a ticket.
+async function clearTicketWork(projectId, ticketPath) {
+  try {
+    await api('/api/ticket-in-progress/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId, path: ticketPath }),
+    });
+    settleTicketWork(projectId, ticketPath, undefined, t('ticketInProgress.cleared'));
+    return true;
+  } catch (error) {
+    toast(error.message);
+    return false;
+  }
+}
 
 function toast(message) {
   $('#toast').textContent = message;
@@ -484,7 +611,7 @@ function renderOverview(viewState = state) {
       '<small>' + esc(feature.name) + '</small>' +
       '<small>' + esc(t('dock.rawStatus', { status: raw })) + '</small>' +
       action.reasons.map(reason => '<small class="row-reason">' + esc(reason) + '</small>').join('') +
-      '</div><div class="actions">' + badges(action.label,tone) + (issue.requiresHumanAcceptance ? badges(t('common.requiresHumanAcceptance'),'amber') : '') + '</div></div>';
+      '</div><div class="actions">' + inProgressBadge(issue) + badges(action.label,tone) + (issue.requiresHumanAcceptance ? badges(t('common.requiresHumanAcceptance'),'amber') : '') + '</div></div>';
   };
   // Cross-project lists (可开工/等前置/依赖待核对/等人处理) group their rows
   // by project so tickets from different projects never blur together: each
@@ -564,94 +691,7 @@ function issueActionsMarkup(project, issue) {
   return buttons.length ? '<div class="issue-actions">' + buttons.join('') + '</div>' : '';
 }
 
-function assessmentCardMarkup(issue, showAssessment) {
-  if (!showAssessment || issue.kind !== 'implementation') return '';
-  if (issue.assessmentStale) return '<div class="issue-assessment">' + badges(t('assessment.staleTicket'), 'amber') + '</div>';
-  const assessment = issue.assessment;
-  if (!assessment) return '';
-  return '<div class="issue-assessment">' +
-    assessmentStarsMarkup(assessment.difficulty.stars) + assessmentRiskMarkup(assessment.risk) +
-    badges(t('assessment.visibility.' + assessment.visibility), 'blue') + '</div>';
-}
-
-const ASSESSMENT_FILTERS = {
-  stars: ['1', '2', '3', '4', '5'],
-  risk: ['low', 'medium', 'high', 'critical'],
-  visibility: ['direct', 'scenario', 'developer', 'internal'],
-  checkpoint: ['recommended', 'optional', 'none'],
-};
-
-function syncAssessmentFacets(feature, projectId, viewState) {
-  const scope = JSON.stringify([projectId, feature?.id]);
-  const enabled = viewState.showAssessment !== false && ['valid', 'partial'].includes(feature?.assessment?.status);
-  if (viewState.assessmentScope !== scope || !enabled) {
-    viewState.assessmentScope = scope;
-    viewState.assessmentFilters = {};
-  }
-  if (!enabled) return [];
-  return Object.keys(ASSESSMENT_FILTERS).filter(facet => {
-    if (facet === 'checkpoint' && feature.assessment.status === 'partial') {
-      delete viewState.assessmentFilters?.checkpoint;
-      return false;
-    }
-    return true;
-  });
-}
-
-function assessmentFilterMarkup(facets, filters = {}) {
-  if (!facets.length) return '';
-  const label = (facet, value) => facet === 'stars' ? assessmentStarsLabel(value)
-    : t((facet === 'checkpoint' ? 'assessment.detail.' : 'assessment.') + facet + '.' + value);
-  return '<div class="assessment-filter-bar"><div class="assessment-filter-fields">' + facets.map(facet =>
-    '<label class="filter">' + esc(t('assessment.filter.' + facet)) + '<select id="assessment-' + facet + '" data-assessment-filter="' + facet + '">' +
-    [['all', t('common.all')], ...ASSESSMENT_FILTERS[facet].map(value => [value, label(facet, value)])].map(([value, text]) =>
-      '<option value="' + value + '"' + ((filters[facet] || 'all') === value ? ' selected' : '') + '>' + esc(text) + '</option>'
-    ).join('') + '</select></label>'
-  ).join('') + '</div><button type="button" class="button" data-assessment-clear>' + esc(t('assessment.filter.clear')) + '</button></div>';
-}
-
-function assessmentFacetsAttribute(issue, feature, showAssessment) {
-  if (!showAssessment || !['valid', 'partial'].includes(feature.assessment?.status) || issue.kind !== 'implementation' || !issue.assessment || issue.assessmentStale) return '';
-  const assessment = issue.assessment;
-  const values = ['stars:' + assessment.difficulty.stars, 'risk:' + assessment.risk, 'visibility:' + assessment.visibility];
-  if (feature.assessment.status === 'valid') values.push('checkpoint:' + assessment.checkpoint);
-  return ' data-assessment-facets="' + esc(values.join(' ')) + '"';
-}
-
-function assessmentSummaryMarkup(feature) {
-  const issues = feature.issues.filter(issue => issue.kind === 'implementation');
-  const valid = issues.filter(issue => issue.assessment && !issue.assessmentStale);
-  const needsReview = issues.filter(issue => issue.assessmentStale).length;
-  const distribution = [1, 2, 3, 4, 5].map(stars =>
-    '<span class="badge">' + esc(assessmentStarsLabel(stars)) + ' · ' + valid.filter(issue => issue.assessment.difficulty.stars === stars).length + '</span>'
-  ).join('');
-  return '<section id="assessment-summary" class="panel assessment-summary" aria-label="' + esc(t('assessment.summary.title')) + '">' +
-    '<h2>' + esc(t('assessment.summary.title')) + '</h2>' +
-    '<p>' + esc(t('assessment.summary.coverage', { valid: valid.length, total: issues.length, review: needsReview })) + '</p>' +
-    '<div class="assessment-distribution">' + distribution + '</div></section>';
-}
-
-function assessmentCheckpointsMarkup(project, feature) {
-  const recommended = feature.issues.filter(issue => issue.kind === 'implementation' && !issue.assessmentStale && issue.assessment?.checkpoint === 'recommended');
-  const rows = recommended.map(issue =>
-    '<li class="row assessment-checkpoint-row" data-ctx-doc="' + esc(issue.path) + '" data-ctx-project="' + esc(project.id) + '" data-ctx-kind="issue">' +
-      doc(issue.name, project.id, issue.path, 'link', '', 'issue') + issueState(issue) + '</li>'
-  ).join('');
-  return '<section id="assessment-checkpoints" class="panel assessment-summary" aria-label="' + esc(t('assessment.summary.pauseTitle')) + '">' +
-    '<div class="assessment-checkpoint-heading"><h2>' + esc(t('assessment.summary.pauseTitle')) + '</h2><span class="badge">' + recommended.length + '</span></div>' +
-    '<p>' + esc(t('assessment.detail.advisoryNote')) + '</p>' +
-    (rows ? '<ul class="assessment-checkpoint-list">' + rows + '</ul>' : '<p>' + esc(t('assessment.summary.noPause')) + '</p>') + '</section>';
-}
-
-function readAssessmentPreference(storage) {
-  try { return storage?.getItem('matt-show-assessment') !== 'false'; } catch { return true; }
-}
-
-function writeAssessmentPreference(storage, show) {
-  try { storage?.setItem('matt-show-assessment', String(show)); } catch { /* local preference unavailable */ }
-}
-
-function issueCard(project, feature, issue, { draggable = false, showAssessment = true } = {}) {
+function issueCard(project, feature, issue, { draggable = false, overlayPrefs = {}, overlayLayers = [] } = {}) {
   const deps = issue.blockerIds.map(id => {
     const blocker = feature.issues.find(item => item.id === id);
     if (!blocker) return '<span>' + esc(t('graph.missingBlocker', { id })) + '</span>';
@@ -674,13 +714,18 @@ function issueCard(project, feature, issue, { draggable = false, showAssessment 
     issue.progressNote?.trim() ? esc(clip(issue.progressNote)) : '',
   ].filter(Boolean).join(' · ');
   const rawStatus = statuses[issue.canonicalStatus] || statuses[issue.status] || issue.status || t('common.unrecorded');
-  const tooltip = docTooltip(project.id, issue.path);
-  return '<article class="panel issue" data-issue="' + esc(issue.id) + '" data-filters="' + esc(issueFilterTags(issue).join(' ')) + '" data-ctx-doc="' + esc(issue.path) + '" data-ctx-project="' + esc(project.id) + '" data-ctx-kind="issue" data-ctx-issue-kind="' + esc(issue.kind) + '"' + mapAttr +
-    (!draggable ? assessmentFacetsAttribute(issue, feature, showAssessment) : '') +
-    (tooltip ? ' title="' + esc(tooltip) + '"' : '') + '><div class="card-top"><div class="card-top-lead">' + handle + issueState(issue) + (issue.requiresHumanAcceptance && !issue.complete && !issue.cancelled ? badges(t('common.requiresHumanAcceptance'),'amber') : '') + issueTypeBadge(issue.type) + '</div><small>' +
+  const slots = resolveIssueOverlays(issue, { prefs: overlayPrefs, layers: overlayLayers });
+  const tooltip = docTooltip(project.id, issue.path, slots.tooltipLines.length ? [issue.path, ...slots.tooltipLines].join('\n') : '');
+  const activeClass = slots.active
+    ? ' is-overlay-active overlay-active-' + esc(slots.active.tone) + (slots.activeLayerId === 'in-progress' ? ' is-in-progress' : '')
+    : '';
+  const overlaySearchAttr = slots.searchText ? ' data-overlay-search="' + esc(slots.searchText) + '"' : '';
+  return '<article class="panel issue' + activeClass + '" data-issue="' + esc(issue.id) + '" data-filters="' + esc(issueFilterTags(issue).join(' ')) + '" data-ctx-doc="' + esc(issue.path) + '" data-ctx-project="' + esc(project.id) + '" data-ctx-kind="issue" data-ctx-issue-kind="' + esc(issue.kind) + '"' + mapAttr +
+    overlaySearchAttr +
+    (tooltip ? ' title="' + esc(tooltip) + '"' : '') + '><div class="card-top"><div class="card-top-lead">' + handle + overlayActiveMarkup(slots.active) + issueState(issue) + (issue.requiresHumanAcceptance && !issue.complete && !issue.cancelled ? badges(t('common.requiresHumanAcceptance'),'amber') : '') + issueTypeBadge(issue.type) + '</div><small>' +
     cardMeta + '</small></div><h3>' +
     doc(issue.name,project.id,issue.path,'link','','issue') + '</h3><small>' + esc(t('dock.rawStatus', { status: rawStatus })) + '</small>' +
-    assessmentCardMarkup(issue, showAssessment) +
+    overlayBadgesMarkup(slots.badges, slots.overflowCount) +
     (deps ? '<div class="deps">' + deps + '</div>' : '') +
     issueActionsMarkup(project, issue) + '</article>';
 }
@@ -709,7 +754,7 @@ function mapView(project,feature) {
     doc(t('project.viewMapOriginal'),project.id,feature.map.path,'button','map') + '</aside></div>';
 }
 
-function graphView(project,feature,issues,kind = 'implementation', showAssessment = true) {
+function graphView(project, feature, issues, kind = 'implementation', { overlayPrefs = {}, overlayLayers = [] } = {}) {
   const layers = computeGraphLayers(issues,feature.issues);
   const graphKey = (project?.id ?? '') + '/' + (feature?.id ?? '') + '/' + kind;
   return '<div class="graph-stage" data-graph-key="' + esc(graphKey) + '">' +
@@ -729,7 +774,7 @@ function graphView(project,feature,issues,kind = 'implementation', showAssessmen
     '<div class="graph-scroll" aria-label="' + esc(t('project.graphAria')) + '" tabindex="0"><div class="graph-canvas-sizer"><div class="graph-canvas"><div class="graph"><canvas class="graph-lines graph-lines-base" aria-hidden="true"></canvas>' +
     layers.map(({isCycle,title,items}) =>
       '<section class="graph-level' + (isCycle ? ' graph-level-cycle' : '') + '"><h3>' + esc(title) +
-      '</h3>' + items.map(issue => issueCard(project,feature,issue,{ draggable: true, showAssessment })).join('') + '</section>').join('') +
+      '</h3>' + items.map(issue => issueCard(project, feature, issue, { draggable: true, overlayPrefs, overlayLayers })).join('') + '</section>').join('') +
     '<canvas class="graph-lines graph-lines-overlay" aria-hidden="true"></canvas></div></div></div></div></div>';
 }
 
@@ -1266,7 +1311,7 @@ function resolveProjectDocView(project, feature, viewState = state, detail = nul
   const cacheKey = projectDocsCacheKey(project.id, includeText);
   const cached = viewState.projectDocsCache?.get?.(cacheKey) ?? viewState.projectDocs ?? null;
   const fallbackFiles = [...new Map(
-    [feature?.spec, feature?.map, ...(project.other ?? []), ...(project.adrs ?? [])]
+    [feature?.spec, feature?.map, ...(project.other ?? []), ...(project.adrs ?? []), ...(project.outOfScope ?? [])]
       .filter(Boolean)
       .map(file => [file.path, { ...file, ext: file.ext || '.md' }]),
   ).values()];
@@ -1316,7 +1361,7 @@ function specSectionChips(spec, projectId) {
     '</div>';
 }
 
-function specSummaryMarkup(feature, projectId = '', showAssessment = true) {
+function specSummaryMarkup(feature, projectId = '', { overlayPrefs = {}, overlayLayers = [], project = null } = {}) {
   if (!feature) return '';
   const issues = feature.issues ?? [];
   const pureMap = Boolean(feature.map) && !issues.length;
@@ -1332,7 +1377,7 @@ function specSummaryMarkup(feature, projectId = '', showAssessment = true) {
     (updated ? '<span>' + esc(t('spec.updated', { date: updated })) + '</span>' : '') + '</div>' +
     (specPath ? '<p class="spec-summary-path">' + uiIcon('path-relative') + '<span>' + esc(specPath) + '</span></p>' : '') +
     (issues.length ? '<div class="spec-summary-progress">' + progressMarkup(issues) + '</div>' : '') +
-    (showAssessment && feature.assessment?.reason ? '<p class="assessment-diagnostic" role="status">' + esc(t('assessment.diagnostics.' + feature.assessment.reason)) + '</p>' : '') +
+    overlayDiagnosticsMarkup(feature, { prefs: overlayPrefs, layers: overlayLayers, project }) +
     specSectionChips(feature.spec, projectId) +
     '</section>';
 }
@@ -1387,11 +1432,9 @@ function projectPage(project, featureId, viewState = state) {
   const mode = validModes.has(requestedMode) ? requestedMode : defaultMode;
   const activeFilter = ISSUE_FILTERS.some(([id]) => id === viewState.issueFilter) ? viewState.issueFilter : 'all';
   const queryValue = viewState.issueQuery || '';
-  const showAssessment = viewState.showAssessment !== false;
-  const assessmentFacets = syncAssessmentFacets(feature, project.id, viewState);
-  const assessmentToggle = (features.some(item => item.assessment) || !showAssessment)
-    ? '<button type="button" class="button" data-assessment-toggle="true" aria-label="' + esc(t('assessment.toggle')) + '" aria-pressed="' + showAssessment + '">' + esc(t(showAssessment ? 'assessment.toggleOn' : 'assessment.toggleOff')) + '</button>'
-    : '';
+  const overlayPrefs = viewState.overlayPrefs ?? {};
+  const overlayLayers = projectOverlayLayers(project, overlayPrefs);
+  const overlayMenu = overlayMenuMarkup(overlayLayers, overlayPrefs, Boolean(viewState.overlayMenuOpen));
   const featurePath = docTooltip(project.id, feature?.spec?.path || feature?.map?.path || '');
   const selector = !feature ? '' : '<label><span>' + esc(t('project.selectFeature')) + unreadDot(projectUnread(project)) + '</span><select id="feature" data-project="' + esc(project.id) + '"' +
     (featurePath ? ' title="' + esc(featurePath) + '"' : '') + '>' +
@@ -1409,19 +1452,17 @@ function projectPage(project, featureId, viewState = state) {
       '<button type="button" class="chip" data-issue-filter="' + id + '" aria-pressed="' + (activeFilter === id) + '">' +
       esc(label) + ' <span class="chip-count">' + counts[id] + '</span></button>'
     ).join('');
-    const assessmentSummary = assessmentFacets.length ? assessmentSummaryMarkup(feature) : '';
-    const assessmentCheckpoints = assessmentFacets.includes('checkpoint') ? assessmentCheckpointsMarkup(project, feature) : '';
-    contents = assessmentSummary + '<div class="ticket-toolbar"><label class="filter">' + esc(t('project.findTickets')) + '<input id="issue-filter" placeholder="' + esc(t('project.searchTicketsPlaceholder')) + '" value="' +
+    contents = '<div class="ticket-toolbar"><label class="filter">' + esc(t('project.findTickets')) + '<input id="issue-filter" placeholder="' + esc(t('project.searchTicketsPlaceholder')) + '" value="' +
       esc(queryValue) + '"></label><div class="filter-bar"><div class="filter-chips" role="group" aria-label="' + esc(t('project.filterTicketsAria')) + '">' +
-      chips + '</div><small id="filter-count" class="filter-count" aria-live="polite"></small></div>' + assessmentFilterMarkup(assessmentFacets, viewState.assessmentFilters) + '</div>' + assessmentCheckpoints + '<div class="issue-grid">' +
-      (feature.issues.map(issue => issueCard(project,feature,issue,{ showAssessment })).join('') || empty(t('project.emptyTickets'))) +
+      chips + '</div><small id="filter-count" class="filter-count" aria-live="polite"></small></div></div><div class="issue-grid">' +
+      (feature.issues.map(issue => issueCard(project, feature, issue, { overlayPrefs, overlayLayers })).join('') || empty(t('project.emptyTickets'))) +
       '</div><p id="filter-empty" class="empty" hidden>' + esc(t('project.emptyFilterResult')) + '</p>';
   } else if (mode === 'graph' && feature) {
     const groups = Map.groupBy(feature.issues,issue => issue.kind);
     contents = '<p class="hint">' + esc(t('project.graphHint')) + '</p>' +
       crossDependenciesPanel(project, feature) +
       ([['implementation', t('project.implGraphTitle')], ['exploration', t('project.explorationGraphTitle')]].map(([kind,title]) => groups.has(kind) ?
-        '<h2 class="graph-title">' + esc(title) + '</h2>' + graphView(project,feature,groups.get(kind),kind,showAssessment) : '').join('') || empty(t('project.emptyGraph')));
+        '<h2 class="graph-title">' + esc(title) + '</h2>' + graphView(project, feature, groups.get(kind), kind, { overlayPrefs, overlayLayers }) : '').join('') || empty(t('project.emptyGraph')));
   } else if (mode === 'triage' && hasTriage) {
     contents = triageView(project);
   } else if (mode === 'progress' && (project.taskBoard || project.progressFiles?.length)) {
@@ -1434,9 +1475,9 @@ function projectPage(project, featureId, viewState = state) {
     contents = docTreeMarkup(resolveProjectDocView(project, feature, viewState));
   }
   return intro(project.name,project.root,(feature?.spec ? doc(t('common.viewSpec'),project.id,feature.spec.path,'button','spec') : '') +
-    assessmentToggle +
+    overlayMenu +
     configCheckEntry(project) +
-    '<button class="button" data-manage="' + esc(project.id) + '">' + esc(t('common.manageRegistration')) + '</button>') + controls + specSummaryMarkup(feature, project.id, showAssessment) + contents;
+    '<button class="button" data-manage="' + esc(project.id) + '">' + esc(t('common.manageRegistration')) + '</button>') + controls + specSummaryMarkup(feature, project.id, { overlayPrefs, overlayLayers, project }) + contents;
 }
 
 /**
@@ -2429,16 +2470,13 @@ function applyIssueFilter(scope = main, viewState = state) {
   if (!grid) return;
   const filter = viewState.issueFilter || 'all';
   const query = viewState.issueQuery || '';
-  const assessmentFilters = Object.entries(viewState.assessmentFilters ?? {}).filter(([, value]) => value && value !== 'all');
   const cards = [...grid.querySelectorAll('.issue')];
   let visible = 0;
   for (const card of cards) {
     const tags = (card.dataset.filters || '').split(' ').filter(Boolean);
-    const facets = (card.dataset.assessmentFacets || '').split(' ');
-    const text = query && card.childNodes
-      ? [...card.childNodes].filter(node => !node.matches?.('.issue-assessment')).map(node => node.textContent).join('')
-      : card.textContent;
-    const show = matchesIssueFilter(tags, text, filter, query) && assessmentFilters.every(([facet, value]) => facets.includes(facet + ':' + value));
+    const overlaySearch = card.dataset.overlaySearch || '';
+    const text = overlaySearch ? (card.textContent || '') + ' ' + overlaySearch : (card.textContent || '');
+    const show = matchesIssueFilter(tags, text, filter, query);
     card.hidden = !show;
     if (show) visible++;
   }
@@ -2450,11 +2488,6 @@ function applyIssueFilter(scope = main, viewState = state) {
       ? t('project.showingTickets', { visible, total: cards.length })
       : t('project.zeroTickets');
   }
-}
-
-function clearAssessmentFilters() {
-  state.assessmentFilters = {};
-  for (const select of main.querySelectorAll('[data-assessment-filter]')) select.value = 'all';
 }
 
 let lastRenderedViewKey = '';
@@ -2725,7 +2758,18 @@ function paint() {
   renderProjectTree();
   $('#crumb').innerHTML = esc(t('topbar.crumbRoot')) + ' <span>／</span> ' + esc((view === 'project' ? project?.name : null) || (NAV_ITEMS.find(([page]) => page === view) ? t(NAV_ITEMS.find(([page]) => page === view)[2]) : t('topbar.crumbOverview')));
   const versionEl = $('#app-version');
-  if (versionEl) versionEl.textContent = (state.version ? 'v' + state.version : '') + (state.buildStamp ? ' · ' + t('app.buildStamp', { stamp: state.buildStamp }) : '');
+  if (versionEl) {
+    versionEl.innerHTML = formatVersionTrigger({
+      version: state.version,
+      buildStamp: state.buildStamp,
+      updateState: state.update,
+      t,
+      esc,
+    });
+    versionEl.classList.toggle('has-update', Boolean(state.update?.hasBadge));
+    versionEl.title = t('update.triggerTitle');
+    versionEl.setAttribute('aria-label', t('update.triggerTitle'));
+  }
   const tabsBefore = view === 'project' ? readTabScroll() : null;
   if (view === 'project') {
     main.innerHTML = projectPage(project,featureId);
@@ -2772,16 +2816,19 @@ function paint() {
 /**
  * Whether a dock acceptance interaction is in progress: the inline confirm bar
  * is open, focus sits in one of its reason inputs or the acceptance editor
- * controls, or the acceptance editor holds unsaved edits. The silent refresher
- * waits while this is true so a background repaint never wipes what the reader
- * is typing. `doc` is injectable so Node tests can drive it without a real DOM.
+ * controls, the acceptance editor holds unsaved edits, or the work-note input
+ * of the in-progress bar holds an unsaved edit. The silent refresher waits
+ * while this is true so a background repaint never wipes what the reader is
+ * typing. `doc` is injectable so Node tests can drive it without a real DOM.
  */
 export function dockAcceptanceEditing(doc = hasDom ? document : null) {
   if (!doc?.querySelector) return false;
   if (doc.querySelector('#dock .dock-action-confirm:not([hidden])')) return true;
   const active = doc.activeElement;
   if (active?.closest?.('#dock') && active.matches?.('[data-human-acceptance-toggle],[data-human-acceptance-note],[data-action-note]')) return true;
-  return Boolean(doc.querySelector('#dock .dock-acceptance-editor[data-dirty="true"]'));
+  if (doc.querySelector('#dock .dock-acceptance-editor[data-dirty="true"]')) return true;
+  const workNote = doc.querySelector('#dock [data-work-note]');
+  return Boolean(workNote && workNote.value !== (workNote.dataset?.savedNote ?? ''));
 }
 
 function createSilentRefresher({
@@ -2864,7 +2911,6 @@ function applyDeckQuietly(result) {
   const openDetails = new Set([...main.querySelectorAll('details[open] > summary')].map(el => el.textContent));
   const activeEl = document.activeElement;
   const autoFilterFocused = activeEl?.matches('[data-auto-acceptance-filter]');
-  const focusedAssessmentFilterId = activeEl?.matches('[data-assessment-filter]') ? activeEl.id : '';
   const focusedFilterId = activeEl?.id === 'issue-filter' || activeEl?.id === 'doc-tree-filter' ? activeEl.id : '';
   const selStart = focusedFilterId ? activeEl.selectionStart : null;
   const selEnd = focusedFilterId ? activeEl.selectionEnd : null;
@@ -2888,7 +2934,6 @@ function applyDeckQuietly(result) {
   main.scrollLeft = mainScroll.left;
   main.scrollTop = mainScroll.top;
   if (autoFilterFocused) $('[data-auto-acceptance-filter]')?.focus({ preventScroll: true });
-  if (focusedAssessmentFilterId) ($('#' + focusedAssessmentFilterId) ?? $('#issue-filter'))?.focus({ preventScroll: true });
   if (focusedFilterId) {
     const input = $('#' + focusedFilterId);
     if (input) {
@@ -2907,9 +2952,9 @@ const refresher = createSilentRefresher({
   isBlocked: () => (hasDom && (document.visibilityState === 'hidden'
     || Boolean($('#editor')?.open || $('#search-dialog')?.open)
     || Boolean($('#context-menu') && !$('#context-menu').hidden)
-    || acceptingTicket || assessmentOpening)),
+    || acceptingTicket || overlayRefreshing)),
   deferDeck: () => hasDom && (dockAcceptanceEditing() || Boolean(document.querySelector('.graph-stage.is-fullscreen'))),
-  applyAssessment: mergeAssessmentDisplay,
+  applyAssessment: mergeOverlayDisplay,
 });
 
 let acceptingTicket = false;
@@ -3139,41 +3184,235 @@ async function load() {
 // Refresh the optional display independently when a formal acceptance draft is
 // open. Its ticket record (including the revision used for writeback) stays
 // bound to the current editor until the ordinary refresh can safely run.
-let assessmentOpening = false;
-async function reopenAssessmentDisplay() {
+let overlayRefreshing = false;
+async function reopenOverlayLayer(layerId) {
   refresher.invalidate();
   const result = await api('/api/deck');
   handoffUnread.scan(result.handoffs ?? []);
-  state.showAssessment = true;
-  writeAssessmentPreference(localStorage, true);
+  state.overlayPrefs = { ...state.overlayPrefs, [layerId]: true };
+  writeOverlayPrefs(localStorage, state.overlayPrefs);
   if (!dockAcceptanceEditing()) {
     refresher.record(result);
     applyDeckQuietly(result);
     return;
   }
-  mergeAssessmentDisplay(result, true);
+  mergeOverlayDisplay(result, true);
 }
 
-function mergeAssessmentDisplay(result, repaint = false) {
-  if (!state.showAssessment) return;
+function syncWorkStateEditorControls(form) {
+  if (!form) return;
+  const rows = [...form.querySelectorAll('[data-work-state-row]')];
+  const addBtn = form.querySelector('[data-work-state-add]');
+  if (addBtn) addBtn.disabled = rows.length >= OVERLAY_MAX_WORK_STATES;
+  for (const row of rows) {
+    const removeBtn = row.querySelector('[data-work-state-remove]');
+    if (removeBtn) removeBtn.disabled = rows.length <= 1;
+  }
+}
+
+function mergeOverlayDisplay(result, repaint = false) {
+  if (Array.isArray(result?.workStates) && JSON.stringify(state.workStates) !== JSON.stringify(result.workStates)) {
+    state.workStates = result.workStates;
+    repaint = true;
+  }
   for (const project of state.projects) {
     const fresh = result.projects.find(item => item.id === project.id);
+    if (!fresh) continue;
+    if (JSON.stringify(project.overlayLayers) !== JSON.stringify(fresh.overlayLayers) ||
+        JSON.stringify(project.overlayDiagnostics) !== JSON.stringify(fresh.overlayDiagnostics)) {
+      project.overlayLayers = fresh.overlayLayers;
+      project.overlayDiagnostics = fresh.overlayDiagnostics;
+      repaint = true;
+    }
     for (const feature of project.features ?? []) {
       const next = fresh?.features?.find(item => item.id === feature.id);
-      if (!feature.assessment && !next?.assessment) continue;
-      const rows = new Map(next?.issues.map(item => [item.path, item]));
-      if (JSON.stringify(feature.assessment) !== JSON.stringify(next?.assessment)) repaint = true;
-      feature.assessment = next?.assessment;
+      if (!next) continue;
+      if (JSON.stringify(feature.assessment) !== JSON.stringify(next.assessment) ||
+          JSON.stringify(feature.overlayDiagnostics) !== JSON.stringify(next.overlayDiagnostics)) repaint = true;
+      feature.assessment = next.assessment;
+      feature.overlayDiagnostics = next.overlayDiagnostics;
+      const rows = new Map(next.issues.map(item => [item.path, item]));
       for (const issue of feature.issues) {
         const ticket = rows.get(issue.path);
         if (issue.assessmentStale !== ticket?.assessmentStale ||
-            JSON.stringify(issue.assessment) !== JSON.stringify(ticket?.assessment)) repaint = true;
+            JSON.stringify(issue.assessment) !== JSON.stringify(ticket?.assessment) ||
+            JSON.stringify(issue.overlays) !== JSON.stringify(ticket?.overlays)) repaint = true;
         issue.assessment = ticket?.assessment;
         issue.assessmentStale = ticket?.assessmentStale;
+        issue.overlays = ticket?.overlays;
       }
     }
   }
   if (repaint) paint();
+}
+
+function renderUpdateTrigger() {
+  const versionEl = $('#app-version');
+  if (!versionEl) return;
+  versionEl.innerHTML = formatVersionTrigger({
+    version: state.version,
+    buildStamp: state.buildStamp,
+    updateState: state.update,
+    t,
+    esc,
+  });
+  versionEl.classList.toggle('has-update', Boolean(state.update?.hasBadge));
+  versionEl.title = t('update.triggerTitle');
+  versionEl.setAttribute('aria-label', t('update.triggerTitle'));
+}
+
+function paintUpdateDialog() {
+  const dialog = $('#editor');
+  if (!dialog || !dialog.open || dialog.dataset.dialogKind !== 'update') return;
+  dialog.innerHTML = renderUpdateDialogMarkup({
+    updateState: state.update,
+    version: state.version,
+    isDesktop: Boolean(desktop?.checkForUpdates),
+    locale: state.locale,
+    t,
+    esc,
+  });
+}
+
+async function runBrowserUpdateCheck() {
+  state.update = {
+    ...(state.update ?? {}),
+    status: 'checking',
+    currentVersion: state.version,
+    error: null,
+    canInstall: false,
+  };
+  paintUpdateDialog();
+  try {
+    const response = await fetch('/api/app-update', {
+      headers: { 'Accept-Language': state.locale },
+    });
+    const payload = await response.json();
+    if (!response.ok || !payload?.ok) {
+      state.update = {
+        status: 'error',
+        currentVersion: payload?.currentVersion ?? state.version,
+        releaseUrl: payload?.releaseUrl ?? 'https://github.com/lujian101/matt-deck/releases',
+        lastCheckedAt: payload?.checkedAt ?? new Date().toISOString(),
+        error: payload?.error ?? t('update.status.error'),
+        canInstall: false,
+        release: null,
+        hasBadge: false,
+      };
+    } else {
+      state.update = {
+        status: payload.updateAvailable ? 'available' : 'up-to-date',
+        currentVersion: payload.currentVersion ?? state.version,
+        releaseUrl: payload.releaseUrl,
+        lastCheckedAt: payload.checkedAt,
+        error: null,
+        canInstall: false,
+        release: payload,
+        hasBadge: Boolean(payload.updateAvailable),
+      };
+    }
+  } catch (error) {
+    state.update = {
+      status: 'error',
+      currentVersion: state.version,
+      releaseUrl: 'https://github.com/lujian101/matt-deck/releases',
+      lastCheckedAt: new Date().toISOString(),
+      error: error?.message || t('update.status.error'),
+      canInstall: false,
+      release: null,
+      hasBadge: false,
+    };
+  }
+  renderUpdateTrigger();
+  paintUpdateDialog();
+}
+
+async function triggerUpdateCheck() {
+  if (desktop?.checkForUpdates) {
+    const res = await desktop.checkForUpdates();
+    if (res?.state) {
+      state.update = res.state;
+      renderUpdateTrigger();
+      paintUpdateDialog();
+    }
+    return;
+  }
+  await runBrowserUpdateCheck();
+}
+
+async function openUpdateDialog({ autoCheck = false } = {}) {
+  const dialog = $('#editor');
+  if (!dialog) return;
+  closeNavigationDrawer();
+  dialog.dataset.dialogKind = 'update';
+  if (desktop?.getUpdateState && !state.update) {
+    try {
+      const res = await desktop.getUpdateState();
+      if (res?.ok && res.state) state.update = res.state;
+    } catch {}
+  }
+  dialog.innerHTML = renderUpdateDialogMarkup({
+    updateState: state.update,
+    version: state.version,
+    isDesktop: Boolean(desktop?.checkForUpdates),
+    locale: state.locale,
+    t,
+    esc,
+  });
+  if (!dialog.open) dialog.showModal();
+  const status = state.update?.status || 'idle';
+  if (autoCheck || status === 'idle' || status === 'error') {
+    await triggerUpdateCheck();
+  }
+}
+
+async function handleUpdateAction(action, target) {
+  if (action === 'close') {
+    $('#editor')?.close();
+    return;
+  }
+  if (action === 'check') {
+    if (target) target.disabled = true;
+    try { await triggerUpdateCheck(); } finally { if (target) target.disabled = false; }
+    return;
+  }
+  if (action === 'download' && desktop?.downloadUpdate) {
+    const res = await desktop.downloadUpdate();
+    if (res?.state) {
+      state.update = res.state;
+      renderUpdateTrigger();
+      paintUpdateDialog();
+    } else if (res && !res.ok && res.error) {
+      toast(res.error);
+    }
+    return;
+  }
+  if (action === 'cancel' && desktop?.cancelUpdateDownload) {
+    await desktop.cancelUpdateDownload();
+    return;
+  }
+  if (action === 'install' && desktop?.installUpdate) {
+    const res = await desktop.installUpdate();
+    if (res && !res.ok && res.error) toast(res.error);
+    return;
+  }
+  if (action === 'skip' && desktop?.skipUpdateVersion) {
+    const ver = state.update?.release?.latestVersion;
+    if (ver) await desktop.skipUpdateVersion(ver);
+    return;
+  }
+  if (action === 'unskip' && desktop?.skipUpdateVersion) {
+    await desktop.skipUpdateVersion(null);
+    return;
+  }
+  if (action === 'open-release') {
+    if (desktop?.openUpdateReleasePage) {
+      await desktop.openUpdateReleasePage();
+    } else {
+      const url = state.update?.release?.releaseUrl || state.update?.releaseUrl || 'https://github.com/lujian101/matt-deck/releases';
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
 }
 
 async function loadDemoProject(button) {
@@ -3409,6 +3648,9 @@ function jump(anchor,root) {
 
 let dockToken = 0;
 let renderedDockKey = '';
+// The ticket whose work-note input the context menu's "edit work note" wants
+// focused; the load that renders that very ticket consumes the request.
+let dockWorkNoteFocus = null;
 let lastGraphDockWidth = -1;
 const dockWide = () => matchMedia(DOCK_WIDE_QUERY).matches;
 const graphDockContext = () => {
@@ -3523,11 +3765,28 @@ function renderDock() {
   }
   if (isRecordDetailType(detail.type)) {
     if (currentDockKey() === renderedDockKey && dockEl.querySelector('.dock-body')) {
-      const slot = dockEl.querySelector('.dock-assessment-slot');
+      const project = state.projects.find(item => item.id === id);
+      const found = findDockRecord(project, detail);
+      const layers = projectOverlayLayers(project, state.overlayPrefs);
+      const showInProgress = isOverlayLayerEnabled('in-progress', state.overlayPrefs, layers);
+      const slot = dockEl.querySelector('.dock-overlay-sections-slot');
       if (slot) {
-        const found = findDockRecord(state.projects.find(item => item.id === id), detail);
-        const markup = ticketAssessmentDetailMarkup({ issue: found?.record, featureAssessment: found?.feature?.assessment, showAssessment: state.showAssessment });
+        const markup = dockOverlaySectionsMarkup({ issue: found?.record, overlayPrefs: state.overlayPrefs, overlayLayers: layers });
         if (slot.innerHTML !== markup) slot.innerHTML = markup;
+      }
+      // The interactive overlay bar follows the ticket's work state and layer
+      // toggle the same way, so a mark, a saved note or a layer toggle shows
+      // at once; focus returns to the note input when the reader was in it.
+      const workSlot = detail.type === 'issue' ? dockEl.querySelector('.dock-work-slot') : null;
+      if (workSlot) {
+        const signature = showInProgress ? workStateSignature(found?.record) + '|' + JSON.stringify(state.workStates ?? []) : '';
+        if (workSlot.dataset.workState !== signature) {
+          const wasInNote = workSlot.contains(document.activeElement);
+          workSlot.innerHTML = dockInteractiveMarkup({ projectId: id, issue: found?.record, overlayPrefs: state.overlayPrefs, overlayLayers: layers, workStates: state.workStates, showQuickMark: true });
+          workSlot.dataset.workState = signature;
+          const input = workSlot.querySelector('[data-work-note]');
+          if (wasInNote && input) focusWorkNoteInput(input);
+        }
       }
       return;
     }
@@ -3604,6 +3863,9 @@ async function loadRecordIntoDock(projectId, detail) {
   if (!dockEl) return;
   const token = ++dockToken;
   renderedDockKey = currentDockKey();
+  // A re-render while the reader sits in the work-note input gives focus back
+  // to it once the new input exists.
+  const keepWorkNoteFocus = detail.type === 'issue' && hasDom && Boolean(document.activeElement?.matches?.('#dock [data-work-note]'));
   const project = state.projects.find(item => item.id === projectId);
   const found = findDockRecord(project, detail);
   if (!project || !found) {
@@ -3628,7 +3890,8 @@ async function loadRecordIntoDock(projectId, detail) {
         id: blockerId,
         record: (found.feature?.issues ?? []).find(item => item.id === blockerId) ?? null,
       }));
-      body = issueDetailMarkup({ projectId, issue: record, blockerRecords, siblings: found.feature?.issues ?? [], statuses, html: result.html, canAccept: Boolean(desktop?.acceptTicket), featureAssessment: found.feature?.assessment, showAssessment: state.showAssessment });
+      const layers = projectOverlayLayers(project, state.overlayPrefs);
+      body = issueDetailMarkup({ projectId, issue: record, blockerRecords, siblings: found.feature?.issues ?? [], statuses, html: result.html, canAccept: Boolean(desktop?.acceptTicket), overlayPrefs: state.overlayPrefs, overlayLayers: layers, workStates: state.workStates, showQuickMark: true });
     } else if (detail.type === 'bug') {
       body = bugDetailMarkup({ bug: record, html: result.html });
     } else {
@@ -3648,6 +3911,14 @@ async function loadRecordIntoDock(projectId, detail) {
       ticketUnread.acknowledge(projectId, detail.path);
       paint();
     }
+    // Focus asked for by the context menu's "edit work note" for this very
+    // ticket, or kept across a re-render while the reader sat in the note input.
+    if (detail.type === 'issue') {
+      const wanted = dockWorkNoteFocus?.projectId === projectId && dockWorkNoteFocus?.path === detail.path;
+      const input = wanted || keepWorkNoteFocus ? dockEl.querySelector('[data-work-note]') : null;
+      if (input) focusWorkNoteInput(input);
+      if (wanted) dockWorkNoteFocus = null;
+    }
     const bodyEl = dockEl.querySelector('.dock-body');
     if (bodyEl && state.dockAnchor) {
       jump(state.dockAnchor, bodyEl);
@@ -3659,6 +3930,36 @@ async function loadRecordIntoDock(projectId, detail) {
       dockHeaderMarkup({ typeLabel: badge.label, tone: badge.tone, title }) +
       '<div class="dock-body">' + empty(error.message) + '</div>';
   }
+}
+
+// Focus the work-note input with the caret at the end of the stored note.
+function focusWorkNoteInput(input) {
+  input.focus({ preventScroll: true });
+  try { input.setSelectionRange(input.value.length, input.value.length); } catch {}
+}
+
+// Open a ticket in the dock with the work-note input focused. A ticket that
+// is already showing is focused in place; otherwise the load that renders it
+// picks the request up (see `dockWorkNoteFocus`). A collapsed panel cannot
+// show the editor, so the request also expands it.
+function focusDockWorkNote(projectId, ticketPath) {
+  if (state.dock.collapsed) {
+    state.dock.collapsed = false;
+    writeDockPrefs(localStorage, { collapsed: false });
+  }
+  if (state.dockGraphCollapsed) {
+    state.dockGraphCollapsed = false;
+    writeGraphCollapsed(localStorage, false);
+  }
+  const [, id, , detail] = route();
+  const input = detail?.type === 'issue' && detail.path === ticketPath && id === projectId ? $('#dock [data-work-note]') : null;
+  if (input) {
+    dockWorkNoteFocus = null;
+    focusWorkNoteInput(input);
+    return;
+  }
+  dockWorkNoteFocus = { projectId, path: ticketPath };
+  selectDetail('issue', projectId, ticketPath);
 }
 
 function renderSkillIntoDock(detail) {
@@ -4074,7 +4375,6 @@ async function selectSearchResult(index) {
     if (target.mode === 'tickets') {
       state.issueFilter = 'all';
       state.issueQuery = '';
-      clearAssessmentFilters();
       const input = $('#issue-filter');
       if (input) input.value = '';
       for (const chip of main.querySelectorAll('[data-issue-filter]')) chip.setAttribute('aria-pressed', String(chip.dataset.issueFilter === 'all'));
@@ -4103,7 +4403,13 @@ const closeNavigationDrawer = hasDom
 
 if (hasDom) {
   document.addEventListener('click',async event => {
-    const target = event.target.closest('[data-accept-ticket],[data-save-human-acceptance],[data-confirm-accept-action],[data-cancel-accept-action],[data-authorize-link],[data-doc],[data-anchor],[data-copy],[data-dismiss],[data-add],[data-demo-project],[data-manage],[data-remove],[data-delete-handoff],[data-handoff-refresh],[data-check],[data-mode],[data-skills-tab],[data-skills-refresh],[data-skills-baseline],[data-skill-root-switch],[data-skill-root-reset],[data-skill-root-standard],[data-skill-cli-run],[data-skill-cli-update-all],[data-skill-cli-cancel],[data-skill-job-toggle],[data-skill-job-dismiss],[data-skill-open-terminal],[data-skill-upstream-info],[data-skill-page],[data-capability-filter],[data-capability-node],[data-skill-select],[data-scroll],[data-toggle],[data-actionable-toggle],[data-waiting-toggle],[data-checking-toggle],[data-human-toggle],[data-issue-filter],[data-assessment-toggle],[data-assessment-clear],[data-task-filter],[data-task-note-toggle],[data-glossary-category],[data-glossary-file],[data-knowledge-source],[data-knowledge-type],[data-knowledge-lifecycle],[data-knowledge-retry],[data-doc-tree-expand],[data-doc-tree-retry],[data-search-open],[data-search-index],[data-pick],[data-config-check],[data-dock-back],[data-dock-clear],[data-dock-collapse],[data-dock-expand],[data-dock-open],[data-copy-code]');
+    if (state.overlayMenuOpen && !event.target.closest?.('[data-overlay-menu-wrap]')) {
+      state.overlayMenuOpen = false;
+      const pop = $('#overlay-menu-popover');
+      if (pop) pop.hidden = true;
+      $('[data-overlay-menu-toggle]')?.setAttribute('aria-expanded', 'false');
+    }
+    const target = event.target.closest('[data-accept-ticket],[data-save-human-acceptance],[data-confirm-accept-action],[data-cancel-accept-action],[data-authorize-link],[data-doc],[data-anchor],[data-copy],[data-dismiss],[data-add],[data-demo-project],[data-manage],[data-remove],[data-delete-handoff],[data-handoff-refresh],[data-check],[data-mode],[data-skills-tab],[data-skills-refresh],[data-skills-baseline],[data-skill-root-switch],[data-skill-root-reset],[data-skill-root-standard],[data-skill-cli-run],[data-skill-cli-update-all],[data-skill-cli-cancel],[data-skill-job-toggle],[data-skill-job-dismiss],[data-skill-open-terminal],[data-skill-upstream-info],[data-skill-page],[data-capability-filter],[data-capability-node],[data-skill-select],[data-scroll],[data-toggle],[data-actionable-toggle],[data-waiting-toggle],[data-checking-toggle],[data-human-toggle],[data-issue-filter],[data-overlay-menu-toggle],[data-overlay-layer-toggle],[data-overlay-manage-states],[data-overlay-custom-guide],[data-work-state-add],[data-work-state-remove],[data-work-state-reset],[data-open-local-overlays],[data-work-quick-set],[data-task-filter],[data-task-note-toggle],[data-glossary-category],[data-glossary-file],[data-knowledge-source],[data-knowledge-type],[data-knowledge-lifecycle],[data-knowledge-retry],[data-doc-tree-expand],[data-doc-tree-retry],[data-search-open],[data-search-index],[data-pick],[data-config-check],[data-dock-back],[data-dock-clear],[data-dock-collapse],[data-dock-expand],[data-dock-open],[data-copy-code],[data-work-save],[data-work-clear]');
     if (!target) return;
     const data = target.dataset;
     if (data.acceptTicket !== undefined) {
@@ -4165,6 +4471,26 @@ if (hasDom) {
         target.disabled = false;
         editor.dataset.dirty = 'false';
         await refreshAfterAcceptance();
+      }
+    } else if (data.workQuickSet) {
+      event.preventDefault();
+      target.disabled = true;
+      try { await setTicketWork(data.project, data.path, undefined, data.workQuickSet); }
+      finally { target.disabled = false; }
+    } else if (data.workSave !== undefined || data.workClear !== undefined) {
+      // Workbench-local in-progress bar of the ticket detail: save the
+      // one-line work note, or clear the mark. Neither touches the project.
+      event.preventDefault();
+      const bar = target.closest('.dock-in-progress');
+      if (!bar) return;
+      const clearing = data.workClear !== undefined;
+      const note = clearing ? undefined : String(bar.querySelector('[data-work-note]')?.value ?? '');
+      target.disabled = true;
+      try {
+        if (clearing) await clearTicketWork(data.project, data.path);
+        else await setTicketWork(data.project, data.path, note);
+      } finally {
+        target.disabled = false;
       }
     } else if (data.searchOpen) {
       closeNavigationDrawer();
@@ -4265,6 +4591,14 @@ if (hasDom) {
       }
     }
     else if (data.dismiss) $('#' + data.dismiss).close();
+    else if (data.openUpdate !== undefined) {
+      event.preventDefault();
+      await openUpdateDialog({ autoCheck: false });
+    }
+    else if (data.updateAction) {
+      event.preventDefault();
+      await handleUpdateAction(data.updateAction, target);
+    }
     else if (data.add) { closeNavigationDrawer(); openForm(data.add); }
     else if (data.demoProject !== undefined) { event.preventDefault(); await loadDemoProject(target); }
     else if (data.manage) openForm('project',state.projects.find(item => item.id === data.manage));
@@ -4284,28 +4618,121 @@ if (hasDom) {
       state.humanOpen = !state.humanOpen;
       paint();
       document.querySelector('[data-human-toggle]')?.focus({preventScroll:true});
-    } else if (data.assessmentToggle !== undefined) {
-      if (assessmentOpening) return;
-      if (!state.showAssessment) {
-        assessmentOpening = true;
+    } else if (data.overlayMenuToggle !== undefined) {
+      state.overlayMenuOpen = !state.overlayMenuOpen;
+      const pop = $('#overlay-menu-popover');
+      if (pop) pop.hidden = !state.overlayMenuOpen;
+      target.setAttribute('aria-expanded', String(state.overlayMenuOpen));
+      if (state.overlayMenuOpen) {
+        pop?.querySelector('[data-overlay-layer-toggle]')?.focus({ preventScroll: true });
+      }
+    } else if (data.overlayLayerToggle) {
+      const layerId = data.overlayLayerToggle;
+      if (overlayRefreshing) return;
+      const [, projectId] = route();
+      const project = state.projects.find(item => item.id === projectId);
+      const layers = projectOverlayLayers(project, state.overlayPrefs);
+      const nextEnabled = !isOverlayLayerEnabled(layerId, state.overlayPrefs, layers);
+      if (layerId === 'assessment' && nextEnabled) {
+        overlayRefreshing = true;
         target.disabled = true;
-        try { await reopenAssessmentDisplay(); }
+        try { await reopenOverlayLayer(layerId); }
         catch {
-          state.showAssessment = false;
-          writeAssessmentPreference(localStorage, false);
+          state.overlayPrefs = { ...state.overlayPrefs, [layerId]: false };
+          writeOverlayPrefs(localStorage, state.overlayPrefs);
           paint();
           toast(t('common.temporarilyUnavailable'));
         }
-        finally { assessmentOpening = false; }
+        finally { overlayRefreshing = false; }
       } else {
-        state.showAssessment = false;
-        writeAssessmentPreference(localStorage, false);
+        state.overlayPrefs = { ...state.overlayPrefs, [layerId]: nextEnabled };
+        writeOverlayPrefs(localStorage, state.overlayPrefs);
         paint();
       }
-      $('[data-assessment-toggle]')?.focus({ preventScroll: true });
-    } else if (data.assessmentClear !== undefined) {
-      clearAssessmentFilters();
-      applyIssueFilter();
+      document.querySelector('[data-overlay-layer-toggle="' + CSS.escape(layerId) + '"]')?.focus({ preventScroll: true });
+    } else if (data.overlayManageStates !== undefined) {
+      state.overlayMenuOpen = false;
+      const pop = $('#overlay-menu-popover');
+      if (pop) pop.hidden = true;
+      $('[data-overlay-menu-toggle]')?.setAttribute('aria-expanded', 'false');
+      const dialog = $('#editor');
+      dialog.innerHTML = workStatesDialogMarkup(state.workStates);
+      dialog.showModal();
+      dialog.querySelector('input[name="state-label"]')?.focus({ preventScroll: true });
+    } else if (data.overlayCustomGuide !== undefined) {
+      state.overlayMenuOpen = false;
+      const pop = $('#overlay-menu-popover');
+      if (pop) pop.hidden = true;
+      $('[data-overlay-menu-toggle]')?.setAttribute('aria-expanded', 'false');
+      const [, projectId, featureId] = route();
+      const project = state.projects.find(item => item.id === projectId) ?? null;
+      const feature = project?.features?.find(item => item.id === featureId) ?? (project ? current(project) : null);
+      let localDir = '';
+      if (project?.id && desktop?.getLocalOverlaysDir) {
+        try {
+          const res = await desktop.getLocalOverlaysDir(project.id);
+          if (res?.ok && res.dir) localDir = res.dir;
+        } catch {}
+      }
+      const diagnostics = [
+        ...(feature?.overlayDiagnostics ?? []),
+        ...(project?.overlayDiagnostics ?? []),
+      ].filter(item => item?.layerId !== 'assessment');
+      const dialog = $('#editor');
+      dialog.innerHTML = customOverlayGuideDialogMarkup({
+        project,
+        feature,
+        isDesktop: Boolean(desktop?.openLocalOverlaysDir),
+        localDir,
+        diagnostics,
+        locale: state.locale,
+      });
+      dialog.showModal();
+    } else if (data.openLocalOverlays) {
+      event.preventDefault();
+      if (!desktop?.openLocalOverlaysDir) return;
+      target.disabled = true;
+      try {
+        const res = await desktop.openLocalOverlaysDir(data.openLocalOverlays);
+        if (res && !res.ok) toast(res.error || t('common.openFolderFailed'));
+      } finally {
+        target.disabled = false;
+      }
+    } else if (data.workStateAdd !== undefined) {
+      const form = target.closest('[data-work-states-form]');
+      const listEl = form?.querySelector('[data-work-state-list]');
+      if (!listEl) return;
+      const count = listEl.querySelectorAll('[data-work-state-row]').length;
+      if (count >= OVERLAY_MAX_WORK_STATES) return;
+      listEl.insertAdjacentHTML('beforeend', workStateRowMarkup({ id: '', label: '', tone: 'info' }, count, count + 1));
+      syncWorkStateEditorControls(form);
+      listEl.lastElementChild?.querySelector('input[name="state-label"]')?.focus({ preventScroll: true });
+    } else if (data.workStateRemove !== undefined) {
+      const form = target.closest('[data-work-states-form]');
+      const listEl = form?.querySelector('[data-work-state-list]');
+      if (!listEl || listEl.querySelectorAll('[data-work-state-row]').length <= 1) return;
+      target.closest('[data-work-state-row]')?.remove();
+      syncWorkStateEditorControls(form);
+    } else if (data.workStateReset !== undefined) {
+      const form = target.closest('[data-work-states-form]');
+      const errorEl = form?.querySelector('.form-error');
+      target.disabled = true;
+      if (errorEl) errorEl.textContent = '';
+      try {
+        const res = await api('/api/work-states', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reset: true }),
+        });
+        state.workStates = res.workStates ?? [];
+        $('#editor').close();
+        await load();
+        toast(t('overlays.workStates.resetDone'));
+      } catch (error) {
+        if (errorEl) errorEl.textContent = error.message;
+      } finally {
+        target.disabled = false;
+      }
     } else if (data.issueFilter) {
       state.issueFilter = data.issueFilter;
       for (const chip of document.querySelectorAll('.filter-chips [data-issue-filter]')) {
@@ -4534,6 +4961,39 @@ if (hasDom) {
       }
       return;
     }
+    if (form?.matches?.('[data-work-states-form]')) {
+      event.preventDefault();
+      const save = form.querySelector('[type="submit"]');
+      const errorEl = form.querySelector('.form-error');
+      const rows = [...form.querySelectorAll('[data-work-state-row]')];
+      const workStates = rows.map(row => ({
+        id: String(row.querySelector('input[name="state-id"]')?.value ?? '').trim(),
+        label: String(row.querySelector('input[name="state-label"]')?.value ?? '').trim(),
+        tone: String(row.querySelector('select[name="state-tone"]')?.value ?? 'accent'),
+      })).filter(item => item.label);
+      if (!workStates.length) {
+        if (errorEl) errorEl.textContent = t('overlays.workStates.emptyError');
+        return;
+      }
+      save.disabled = true;
+      if (errorEl) errorEl.textContent = '';
+      try {
+        const res = await api('/api/work-states', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workStates }),
+        });
+        state.workStates = res.workStates ?? workStates;
+        $('#editor').close();
+        await load();
+        toast(t('overlays.workStates.saved'));
+      } catch (error) {
+        if (errorEl) errorEl.textContent = error.message;
+      } finally {
+        save.disabled = false;
+      }
+      return;
+    }
     if (!isRegistrationForm(form)) return;
     event.preventDefault();
     const save = form.querySelector('[type="submit"]');
@@ -4555,18 +5015,30 @@ if (hasDom) {
       state.autoAcceptanceOnly = event.target.checked;
       paint();
       document.querySelector('[data-auto-acceptance-filter]')?.focus({ preventScroll: true });
-    } else if (event.target.matches('[data-assessment-filter]')) {
-      const facet = event.target.dataset.assessmentFilter;
-      const value = event.target.value;
-      if (ASSESSMENT_FILTERS[facet]?.includes(value)) state.assessmentFilters[facet] = value;
-      else delete state.assessmentFilters[facet];
-      applyIssueFilter();
     } else if (event.target.id === 'feature') {
       location.hash = href(event.target.dataset.project, event.target.value);
     } else if (event.target.id === 'decision-filter') {
       state.decisionFilter = event.target.value || 'all';
       paint();
       $('#decision-filter')?.focus({ preventScroll: true });
+    } else if (event.target.matches('[data-work-state-select]')) {
+      const select = event.target;
+      const bar = select.closest('.dock-in-progress');
+      const note = bar ? String(bar.querySelector('[data-work-note]')?.value ?? '') : undefined;
+      const stateId = String(select.value || '').trim();
+      if (!stateId) return;
+      select.disabled = true;
+      void setTicketWork(select.dataset.project, select.dataset.path, note, stateId).finally(() => { select.disabled = false; });
+    } else if (event.target.matches('[data-work-state-quick]')) {
+      const select = event.target;
+      const stateId = String(select.value || '').trim();
+      if (!stateId) return;
+      select.disabled = true;
+      void setTicketWork(select.dataset.project, select.dataset.path, undefined, stateId).finally(() => { select.disabled = false; });
+    } else if (event.target.matches('[data-work-states-form] select[name="state-tone"]')) {
+      const row = event.target.closest('[data-work-state-row]');
+      const swatch = row?.querySelector('.work-state-swatch');
+      if (swatch) swatch.className = 'work-state-swatch overlay-tone-' + event.target.value;
     } else if (event.target.matches('[data-doc-include-text]')) {
       state.docTreeIncludeText = Boolean(event.target.checked);
       const projectId = event.target.closest('[data-doc-tree]')?.dataset.project || route()[1] || '';
@@ -4968,6 +5440,12 @@ if (hasDom) {
       const project = state.projects.find(entry => entry.id === item.payload?.projectId);
       const prompt = buildCheckPrompt(project, item.payload?.path);
       if (prompt) await copy(prompt);
+    } else if (item.action === 'ticket-work-set') {
+      await setTicketWork(item.payload.projectId, item.payload.path, undefined, item.payload.state);
+    } else if (item.action === 'ticket-work-clear') {
+      await clearTicketWork(item.payload.projectId, item.payload.path);
+    } else if (item.action === 'ticket-work-note') {
+      focusDockWorkNote(item.payload.projectId, item.payload.path);
     }
   };
 
@@ -4990,12 +5468,17 @@ if (hasDom) {
       if (!project || !relPath) return;
       event.preventDefault();
       const hasCheckPrompt = Boolean(buildCheckPrompt(project, relPath));
+      // A ticket menu also offers the workbench-local "in progress" toggle,
+      // so the ticket's current record decides which item it shows.
+      const issue = docEl.dataset.ctxKind === 'issue' ? findDockRecord(project, { type: 'issue', path: relPath })?.record : null;
       openContextMenu(event.clientX, event.clientY, buildDocMenuItems({
         project,
         relPath,
         kind: docEl.dataset.ctxKind || '',
         issueKind: docEl.dataset.ctxIssueKind || '',
         mapPath: docEl.dataset.ctxMap || '',
+        issue,
+        workStates: state.workStates,
         hasCheckPrompt,
         isDesktop,
       }));
@@ -5138,11 +5621,13 @@ if (hasDom) {
     if (state.skills) ensureSkills({ force: true });
     paint();
     draw();
+    void load();
   });
   $('#refresh').addEventListener('click',() => { state.skills = null; state.skillError = null; load(); });
   window.addEventListener('hashchange', () => {
     closeContextMenu();
     closeNavigationDrawer();
+    state.overlayMenuOpen = false;
     const nextRoute = route();
     if (!shouldRepaintOnHashChange(lastRenderedViewKey, nextRoute, state)) {
       const [, projectId, , detail] = nextRoute;
@@ -5199,6 +5684,36 @@ if (hasDom) {
       });
     }).observe(main);
   }
+  // Keyboard navigation and Escape closing for the generic overlay popover.
+  document.addEventListener('keydown', event => {
+    if (!state.overlayMenuOpen) return;
+    if ($('#search-dialog')?.open || $('#editor')?.open || ($('#context-menu') && !$('#context-menu').hidden)) return;
+    const pop = $('#overlay-menu-popover');
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      state.overlayMenuOpen = false;
+      if (pop) pop.hidden = true;
+      const trigger = $('[data-overlay-menu-toggle]');
+      trigger?.setAttribute('aria-expanded', 'false');
+      trigger?.focus({ preventScroll: true });
+      return;
+    }
+    if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && pop?.contains(document.activeElement)) {
+      const items = [...pop.querySelectorAll('[data-overlay-layer-toggle],[data-overlay-manage-states],[data-overlay-custom-guide]')];
+      if (!items.length) return;
+      event.preventDefault();
+      const idx = items.indexOf(document.activeElement);
+      const next = items[(idx + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length];
+      next?.focus({ preventScroll: true });
+    }
+  });
+  // Enter inside the work-note input saves the note.
+  $('#dock')?.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || !event.target.matches?.('[data-work-note]')) return;
+    event.preventDefault();
+    event.target.closest('.dock-in-progress')?.querySelector('[data-work-save]')?.click();
+  });
+
   $('#dock').addEventListener('pointerdown',event => {
     const handle = event.target.closest('[data-dock-resize]');
     if (!handle || event.button !== 0) return;
@@ -5247,6 +5762,35 @@ if (hasDom) {
   if (typeof desktop?.onSkillsCliEvent === 'function') {
     desktop.onSkillsCliEvent(event => handleSkillsCliEvent(event));
   }
+  if (typeof desktop?.onUpdateState === 'function') {
+    desktop.onUpdateState(nextState => {
+      state.update = nextState;
+      renderUpdateTrigger();
+      paintUpdateDialog();
+    });
+  }
+  if (typeof desktop?.onOpenUpdateDialog === 'function') {
+    desktop.onOpenUpdateDialog(options => {
+      void openUpdateDialog({ autoCheck: Boolean(options?.autoCheck) });
+    });
+  }
+  if (typeof desktop?.getUpdateState === 'function') {
+    desktop.getUpdateState().then(res => {
+      if (res?.ok && res.state) {
+        state.update = res.state;
+        renderUpdateTrigger();
+        paintUpdateDialog();
+      }
+    }).catch(() => {});
+  }
+  $('#editor')?.addEventListener('change', event => {
+    const checkbox = event.target.closest?.('[data-update-auto-check]');
+    if (!checkbox || !desktop?.setAutoCheckUpdates) return;
+    void desktop.setAutoCheckUpdates(Boolean(checkbox.checked));
+  });
+  $('#editor')?.addEventListener('close', () => {
+    if ($('#editor')?.dataset.dialogKind === 'update') delete $('#editor').dataset.dialogKind;
+  });
   window.setInterval(() => refresher.trigger(), 5000);
   window.addEventListener('focus',() => refresher.trigger());
   document.addEventListener('visibilitychange',() => { if (document.visibilityState === 'visible') refresher.trigger(); });

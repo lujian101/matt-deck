@@ -227,13 +227,13 @@ export const CAPABILITY_NODES = [
     lane: 'entry',
     stepOrder: 12,
     title: 'Triage external issues and requests',
-    summary: 'Classifies incoming feedback, bug reports, and ad-hoc ideas into the inbox, bug list, or out-of-scope archive.',
-    whenToUse: 'When new user feedback, production anomalies, or ad-hoc ideas arrive and need routing and priority.',
-    argsHint: 'Pass a natural-language description or an existing inbox/bug record path.',
-    artifactsHint: 'Inbox & bug folders (auto-detects inbox/, bugs/, docs/inbox/, docs/bugs/, etc., with per-project overrides) and .out-of-scope/*.md',
-    promptTemplate: 'Use triage to classify the following external feedback or pending request and file it in the matching records folder:\n',
-    supportStatus: 'partial',
-    supportLabel: 'Basic read · to enhance (Inbox and Bugs are visualized; .out-of-scope/ archive is paused until a registered project has instances)',
+    summary: 'Triages issues and external requests across tracker roles, verifies claims, writes agent briefs, and archives rejected enhancements in .out-of-scope/.',
+    whenToUse: 'When incoming issues, external requests, or ad-hoc ideas need classification, verification, or an out-of-scope decision.',
+    argsHint: 'Pass a natural-language request or a ticket/record path.',
+    artifactsHint: '.scratch/*/issues/*.md (Status roles & agent briefs) and .out-of-scope/*.md; the workbench also reads optional local inbox/ and bugs/ folders',
+    promptTemplate: 'Use triage to evaluate the following issue or request, apply the triage role, and record an agent brief or .out-of-scope/ entry:\n',
+    supportStatus: 'visualized',
+    supportLabel: 'Visualized (Ticket triage roles, .out-of-scope/ archives in Decisions, plus optional local inbox & bugs views)',
   },
   {
     id: 'diagnosing-bugs',
@@ -643,7 +643,14 @@ function collectProjectHit(nodeId, project, locale) {
       };
     }
     case 'triage': {
-      const count = inbox.length + bugs.length;
+      const outOfScope = project.outOfScope ?? [];
+      const triageTickets = features.flatMap(f =>
+        (f.issues ?? []).filter(i => {
+          const role = String(i.status ?? '').trim().toLowerCase();
+          return role === 'needs-triage' || role === 'needs-info' || role === 'wontfix';
+        }),
+      );
+      const count = outOfScope.length + triageTickets.length + inbox.length + bugs.length;
       if (!count) return null;
       return {
         featureId: '',

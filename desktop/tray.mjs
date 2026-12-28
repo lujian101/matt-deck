@@ -43,13 +43,25 @@ export function buildTrayMenuTemplate({
   closeToTray = resolveCloseBehavior({ platform }) === 'hide',
   debugMode = false,
   debugPending = false,
+  updateVersion = null,
+  updateStatus = 'idle',
+  autoCheckUpdates = true,
   locale,
   onOpen,
   onToggleAutostart,
   onToggleCloseToTray,
   onToggleDebug,
+  onCheckForUpdates,
+  onToggleAutoCheckUpdates,
   onQuit,
 }) {
+  const updateActionLabel = updateStatus === 'checking'
+    ? t('desktop.tray.checkingUpdates', undefined, locale)
+    : updateStatus === 'downloaded' && updateVersion
+      ? t('desktop.tray.installUpdate', { version: updateVersion }, locale)
+      : updateVersion && (updateStatus === 'available' || updateStatus === 'downloading' || updateStatus === 'verifying')
+        ? t('desktop.tray.downloadUpdate', { version: updateVersion }, locale)
+        : t('desktop.tray.checkUpdates', undefined, locale);
   return [
     { label: t('desktop.tray.open', undefined, locale), click: () => onOpen() },
     // Login items only exist on Windows and macOS; Electron ignores them on Linux.
@@ -72,6 +84,18 @@ export function buildTrayMenuTemplate({
       click: item => onToggleDebug?.(Boolean(item.checked)),
     },
     ...(debugPending ? [{ label: t('desktop.tray.debugPending', undefined, locale), enabled: false }] : []),
+    { type: 'separator' },
+    {
+      label: updateActionLabel,
+      enabled: updateStatus !== 'checking',
+      click: () => onCheckForUpdates?.(),
+    },
+    {
+      label: t('desktop.tray.autoCheckUpdates', undefined, locale),
+      type: 'checkbox',
+      checked: Boolean(autoCheckUpdates),
+      click: item => onToggleAutoCheckUpdates?.(Boolean(item.checked)),
+    },
     { type: 'separator' },
     { label: t('desktop.tray.quit', undefined, locale), click: () => onQuit() },
   ];

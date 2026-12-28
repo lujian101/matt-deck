@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, protocol, screen, shell,
+  app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, net, protocol, screen, shell,
 } from 'electron';
 import { createRouter, readConfig } from '../routes.mjs';
 import { resolveSkillRoot } from '../skills.mjs';
@@ -13,11 +13,14 @@ import { buildRelaunchArgs, DEBUG_PORT, isDebugActive } from './debug.mjs';
 import { createProtocolHandler, isInternalUrl } from './protocol.mjs';
 import { buildAppMenuTemplate, buildTrayMenuTemplate, buildTrayTooltip, loginItemLaunchArgs, resolveCloseBehavior, resolveTrayIconPath, shouldStartHidden } from './tray.mjs';
 import { createProjectsWatcher } from './watcher.mjs';
+import { createAppUpdater } from './updater.mjs';
 import {
   clampWindowBounds, configPathFor, desktopSettingsPathFor, ensureDataDir, loadDesktopSettings,
-  loadDesktopSettingsSync, loadWindowState, migrateLegacyConfig, planInitialMaximize, resolveDataDir,
-  resolveSavedMaximized, saveDesktopSettings, saveWindowState, saveWindowStateSync, windowStatePathFor,
+  loadDesktopSettingsSync, loadWindowState, localOverlaysDirFor, migrateLegacyConfig, planInitialMaximize, resolveAutoCheckUpdates, resolveDataDir,
+  resolveSavedMaximized, saveDesktopSettings, saveWindowState, saveWindowStateSync, ticketOverlayPathFor,
+  windowStatePathFor,
 } from './store.mjs';
+import { isSafeProjectOverlayId } from '../ticket-overlay-protocol.mjs';
 
 const desktopRoot = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.dirname(desktopRoot);
@@ -52,6 +55,7 @@ let tray = null;
 let route = null;
 let projectsWatcher = null;
 let skillsCli = null;
+let appUpdater = null;
 let stateFile = null;
 let settingsFile = null;
 let desktopSettings = { debugMode: false };
@@ -91,12 +95,15 @@ async function start() {
     packaged ? path.join(appRoot, 'build', 'seed-deck.json') : path.join(repoRoot, 'deck.local.json'),
   ].filter(Boolean);
   await migrateLegacyConfig({ configPath, candidates });
+  const localOverlaysDir = localOverlaysDirFor(dataDir);
   route = createRouter({
     configPath,
     appRoot,
     defaultProjectsEnv: '[]',
     assetRoot,
     demoRoot: path.join(dataDir, 'demo-project'),
+    ticketOverlayPath: ticketOverlayPathFor(dataDir),
+    localOverlaysDir,
     onCatalog: projects => projectsWatcher?.observeCatalog(projects)?.catch(() => {}),
     getDefaultLocale: () => getLocale(),
   });
@@ -109,6 +116,7 @@ async function start() {
     configPath,
     appRoot,
     defaultProjectsEnv: '[]',
+    localOverlaysDir,
     onProjectsChanged: () => {
       if (win && !win.isDestroyed()) win.webContents.send('matt:projects-changed');
     },
@@ -116,7 +124,33 @@ async function start() {
   app.on('will-quit', () => {
     try { projectsWatcher?.close(); } catch {}
     try { skillsCli?.dispose(); } catch {}
+    try { appUpdater?.dispose(); } catch {}
   });
+  appUpdater = createAppUpdater({
+    currentVersion: app.getVersion(),
+    packaged,
+    dataDir,
+    platform: process.platform,
+    arch: process.arch,
+    execPath: process.execPath,
+    env: process.env,
+    fetchImpl: (url, init) => net.fetch(url, init),
+    shellImpl: shell,
+    getLocale: () => getLocale(),
+    getSettings: () => desktopSettings,
+    patchSettings: patch => patchDesktopSettings(patch),
+    onStateChange: nextState => {
+      trayRefresh?.();
+      if (win && !win.isDestroyed()) win.webContents.send('matt:update-state', nextState);
+    },
+    onQuitForInstall: () => {
+      isQuitting = true;
+      app.quit();
+    },
+  });
+  void appUpdater.cleanup().catch(() => {});
+  appUpdater.startSchedule();
+  trayRefresh?.();
   const desktopActions = createDesktopActions({
     readConfigImpl: () => readConfig({ configPath, appRoot, defaultProjectsEnv: '[]' }),
     shellImpl: shell,
@@ -312,12 +346,17 @@ function createTray() {
       debugActive,
       debugPort: DEBUG_PORT,
     }));
+    const updateState = appUpdater?.getState();
+    const highlightedVersion = updateState?.hasBadge ? updateState.release?.latestVersion ?? null : null;
     tray.setContextMenu(Menu.buildFromTemplate(buildTrayMenuTemplate({
       platform: process.platform,
       openAtLogin: loginSettings().openAtLogin,
       closeToTray: closeBehavior() === 'hide',
       debugMode: desktopSettings.debugMode,
       debugPending: desktopSettings.debugMode !== debugActive,
+      updateVersion: highlightedVersion,
+      updateStatus: updateState?.status ?? 'idle',
+      autoCheckUpdates: resolveAutoCheckUpdates(desktopSettings),
       onOpen: () => showWindow(),
       onToggleAutostart: checked => {
         app.setLoginItemSettings({ openAtLogin: checked, ...loginItem });
@@ -325,6 +364,18 @@ function createTray() {
       },
       onToggleCloseToTray: checked => { void patchDesktopSettings({ closeToTray: checked }); },
       onToggleDebug: checked => { void toggleDebugMode(checked); },
+      onCheckForUpdates: () => {
+        void (async () => {
+          await showWindow();
+          if (win && !win.isDestroyed()) {
+            const st = appUpdater?.getState()?.status ?? 'idle';
+            win.webContents.send('matt:open-update-dialog', {
+              autoCheck: st === 'idle' || st === 'up-to-date' || st === 'error',
+            });
+          }
+        })();
+      },
+      onToggleAutoCheckUpdates: checked => { void appUpdater?.setAutoCheck(checked); },
       onQuit: () => { isQuitting = true; app.quit(); },
     })));
   };
@@ -442,6 +493,33 @@ function registerIpc(desktopActions) {
     if (!isTrustedSender(event)) return { ok: false, error: t('desktop.error.unauthorized') };
     return desktopActions.openTerminal(targetPath);
   });
+  async function resolveProjectLocalOverlayDir(projectId) {
+    const id = String(projectId ?? '').trim();
+    if (!isSafeProjectOverlayId(id)) return { ok: false, error: t('backend.errors.projectNotFound') };
+    const config = await readConfig({ configPath, appRoot, defaultProjectsEnv: '[]' });
+    if (!(config.projects ?? []).some(item => item.id === id)) {
+      return { ok: false, error: t('backend.errors.projectNotFound') };
+    }
+    return { ok: true, dir: path.join(localOverlaysDir, id) };
+  }
+  ipcMain.handle('matt:local-overlays-dir', async (event, projectId) => {
+    if (!isTrustedSender(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    return resolveProjectLocalOverlayDir(projectId);
+  });
+  ipcMain.handle('matt:open-local-overlays-dir', async (event, projectId) => {
+    if (!isTrustedSender(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    const resolved = await resolveProjectLocalOverlayDir(projectId);
+    if (!resolved.ok) return resolved;
+    try {
+      await fs.promises.mkdir(resolved.dir, { recursive: true });
+      projectsWatcher?.refresh?.().catch(() => {});
+      const err = await shell.openPath(resolved.dir);
+      if (err) return { ok: false, error: err };
+      return { ok: true, dir: resolved.dir };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  });
   ipcMain.handle('matt:skills-cli-status', async event => {
     const frame = event.senderFrame;
     if (!isTrustedSender(event) || frame !== event.sender.mainFrame || !isInternalUrl(frame?.url)) {
@@ -462,6 +540,48 @@ function registerIpc(desktopActions) {
       return { ok: false, code: 'unauthorized', error: t('desktop.error.unauthorized') };
     }
     return skillsCli ? skillsCli.cancel(jobId) : { ok: false, code: 'no-active-job' };
+  });
+  const isTrustedMainFrame = event => {
+    const frame = event.senderFrame;
+    return isTrustedSender(event) && frame === event.sender.mainFrame && isInternalUrl(frame?.url);
+  };
+  ipcMain.handle('matt:update-state', event => {
+    if (!isTrustedMainFrame(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    return appUpdater ? { ok: true, state: appUpdater.getState() } : { ok: false, error: t('desktop.updater.unavailable') };
+  });
+  ipcMain.handle('matt:update-check', async event => {
+    if (!isTrustedMainFrame(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    if (!appUpdater) return { ok: false, error: t('desktop.updater.unavailable') };
+    return { ok: true, state: await appUpdater.checkForUpdates({ manual: true }) };
+  });
+  ipcMain.handle('matt:update-download', async event => {
+    if (!isTrustedMainFrame(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    if (!appUpdater) return { ok: false, error: t('desktop.updater.unavailable') };
+    return appUpdater.downloadUpdate();
+  });
+  ipcMain.handle('matt:update-cancel', event => {
+    if (!isTrustedMainFrame(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    return appUpdater ? appUpdater.cancelDownload() : { ok: false };
+  });
+  ipcMain.handle('matt:update-install', async event => {
+    if (!isTrustedMainFrame(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    if (!appUpdater) return { ok: false, error: t('desktop.updater.unavailable') };
+    return appUpdater.installUpdate();
+  });
+  ipcMain.handle('matt:update-set-auto-check', async (event, enabled) => {
+    if (!isTrustedMainFrame(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    if (!appUpdater) return { ok: false, error: t('desktop.updater.unavailable') };
+    return appUpdater.setAutoCheck(Boolean(enabled));
+  });
+  ipcMain.handle('matt:update-skip-version', async (event, version) => {
+    if (!isTrustedMainFrame(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    if (!appUpdater) return { ok: false, error: t('desktop.updater.unavailable') };
+    return appUpdater.skipVersion(version);
+  });
+  ipcMain.handle('matt:update-open-release-page', async event => {
+    if (!isTrustedMainFrame(event)) return { ok: false, error: t('desktop.error.unauthorized') };
+    if (!appUpdater) return { ok: false, error: t('desktop.updater.unavailable') };
+    return appUpdater.openReleasePage();
   });
 }
 

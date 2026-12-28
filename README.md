@@ -56,6 +56,7 @@ Matt Deck reads those Markdown files directly from disk with **zero external acc
 - **Skill Capability Map & Upstream Diff Status**: Auto-detects `~/.agents/skills`, `~/.claude/skills`, and `~/.codex/skills` (or switchable in-app), compares local `SKILL.md` git blob SHAs against `mattpocock/skills`, and copies ready-to-run `npx skills` commands.
 - **Built-in Demo Project**: Start empty and click **Load Demo Project** to explore every view without configuring a local repo first.
 - **Strict Read-Only Boundary**: All project files are read-only by default. The only write-back entry point is explicit human acceptance registration on a ticket in the Desktop edition (verified via trusted main-window IPC).
+- **Local "In Progress" Ticket Overlay**: Right-click a ticket card or graph node to mark it in progress (with an optional one-line work note edited in the context menu or the detail panel's top bar). Marks live in a workbench-local overlay file (`ticket-overlay.json` in the desktop data directory, `deck.local.ticket-overlay.json` in browser mode) and are cleared automatically once a ticket completes, is cancelled or is deleted; unreachable projects keep their records.
 
 ---
 

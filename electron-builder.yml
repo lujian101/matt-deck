@@ -8,9 +8,12 @@ files:
   - package.json
   - routes.mjs
   - server.mjs
+  - app-update.mjs
   - markdown-renderer.mjs
   - catalog.mjs
   - ticket-assessment.mjs
+  - ticket-overlay.mjs
+  - ticket-overlay-protocol.mjs
   - demo-project.mjs
   - skills.mjs
   - skills-upstream.mjs

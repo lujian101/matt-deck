@@ -87,9 +87,19 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Prepare release notes
+      - name: Prepare release notes and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          (cd dist && sha256sum *) > "$RUNNER_TEMP/SHA256SUMS.txt"
+          : > "$RUNNER_TEMP/release-notes.md"
+          generated_notes=$(gh api "repos/${GH_REPO}/releases/generate-notes" -f tag_name="$tag" --jq '.body' 2>/dev/null || true)
+          if [ -n "$generated_notes" ]; then
+            printf '%s\n\n' "$generated_notes" >> "$RUNNER_TEMP/release-notes.md"
+          fi
+          cat >> "$RUNNER_TEMP/release-notes.md" <<'EOF'
           ## Downloads
 
           Pick the asset for your platform:
@@ -108,18 +118,18 @@ jobs:
           ## SHA-256 checksums
 
           EOF
+          cat "$RUNNER_TEMP/SHA256SUMS.txt" >> "$RUNNER_TEMP/release-notes.md"
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          assets=(dist/*)
-          if [ "${#assets[@]}" -eq 0 ]; then
+          assets=(dist/* "$RUNNER_TEMP/SHA256SUMS.txt")
+          if [ "${#assets[@]}" -le 1 ]; then
             echo 'No build artifacts were downloaded'
             exit 1
           fi
-          sha256sum "${assets[@]}" >> "$RUNNER_TEMP/release-notes.md"
           tag="${GITHUB_REF_NAME}"
           if gh release view "$tag" >/dev/null 2>&1; then
             is_draft=$(gh release view "$tag" --json isDraft --jq '.isDraft')

@@ -30,6 +30,10 @@ const ICON_BODIES = {
   'arrow-down': '<path d="M12 5v14"/><path d="M19 12l-7 7-7-7"/>',
   'arrow-up-to-line': '<path d="M12 20V8"/><path d="M6 14l6-6 6 6"/><path d="M5 3h14"/>',
   'sort-alpha': '<path d="M4 6h12"/><path d="M4 12h8"/><path d="M4 18h4"/><path d="M19 9v10"/><path d="M16 16l3 3 3-3"/>',
+  'circle-play': '<circle cx="12" cy="12" r="9"/><path d="M10 8.6l5.2 3.4-5.2 3.4z"/>',
+  'circle-slash': '<circle cx="12" cy="12" r="9"/><path d="M5.8 5.8l12.4 12.4"/>',
+  'pencil': '<path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17z"/><path d="M13.5 6.5l3 3"/>',
+  download: '<path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/>',
 };
 
 export const ICON_NAMES = Object.freeze(Object.keys(ICON_BODIES));

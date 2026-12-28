@@ -8,8 +8,9 @@
 
 import { uiIcon } from './icons.mjs';
 import { issueAction } from './actions.mjs';
-import { compareStrings, formatDate, t } from './i18n.mjs';
+import { compareStrings, formatDate, formatDateTime, t } from './i18n.mjs';
 import { crossSourceLabel, issueStatusMeta, issueTypeMeta } from './graph.mjs';
+import { OVERLAY_TONES, isOverlayLayerEnabled } from './overlays.mjs';
 import { esc, pickCurrentFeature } from './search.mjs';
 
 export const DOCK_STORAGE_KEY = 'matt-dock';
@@ -312,6 +313,94 @@ export function issueTypeBadge(type) {
 }
 
 /**
+ * Whether a ticket currently shows the workbench-local "in progress" state:
+ * the snapshot attached one (`issue.inProgress`) and the ticket itself is
+ * still open. A settled ticket never shows it, even if a stale state lingers.
+ */
+export const isInProgress = issue => Boolean(issue?.inProgress) && !issue.complete && !issue.cancelled;
+
+/**
+ * Compact "in progress" badge of a ticket, for the cards, the graph nodes and
+ * the detail panel alike. It leads the badge row ahead of the status badge and
+ * stays apart from the assessment badges below the title; a work note is not
+ * shown here but offered as plain-text tooltip by the caller.
+ */
+function resolveIssueWorkDisplay(issue, workStates = null) {
+  const interactive = issue?.overlays?.['in-progress']?.dockInteractive;
+  const stateId = interactive?.stateId || issue?.inProgress?.state || 'in-progress';
+  const matched = Array.isArray(workStates) ? workStates.find(item => item?.id === stateId) : null;
+  const deleted = Boolean(interactive?.deleted) || (Boolean(Array.isArray(workStates) && workStates.length) && !matched);
+  const label = matched?.label
+    || interactive?.label
+    || issue?.inProgress?.label
+    || t('ticketInProgress.badge');
+  const tone = normalizeOverlayTone(matched?.tone || interactive?.tone || issue?.inProgress?.tone || (deleted ? 'neutral' : 'accent'));
+  return { stateId, label, tone, deleted };
+}
+
+export function inProgressBadge(issue, workStates = null) {
+  if (!isInProgress(issue)) return '';
+  const { label, tone } = resolveIssueWorkDisplay(issue, workStates);
+  const toneClass = tone && tone !== 'accent' ? ' overlay-tone-' + esc(tone) : '';
+  return '<span class="badge in-progress' + toneClass + '">' + esc(label) + '</span>';
+}
+
+/**
+ * Plain-text tooltip of a ticket's work note, or '' when there is none.
+ */
+export const workNoteText = issue => (isInProgress(issue) ? String(issue.inProgress.note ?? '').trim() : '');
+
+/** Longest work note the editor accepts; the overlay store caps its notes at the same length. */
+export const WORK_NOTE_MAX_LENGTH = 200;
+
+/**
+ * Fingerprint of the work state a bar was rendered from ('' when none), so the
+ * app can tell whether the bar needs re-rendering without comparing markup.
+ */
+export const workStateSignature = issue => (isInProgress(issue) ? JSON.stringify(issue.inProgress) : '');
+
+/**
+ * Light status bar at the top of a ticket detail while the ticket is in
+ * progress: the state badge, the time of the last change, a one-line work-note
+ * editor and the action that clears the mark. Nothing is rendered for a
+ * ticket without the work state, so an unmarked ticket keeps its reading
+ * space. The note is user text and only ever appears as an escaped attribute
+ * value, never as markup; `data-saved-note` carries the stored text so the
+ * app can tell an unsaved edit from a settled one.
+ */
+export function inProgressBarMarkup({ projectId = '', issue, workStates = null } = {}) {
+  if (!isInProgress(issue)) return '';
+  const note = String(issue.inProgress.note ?? '');
+  const target = ' data-project="' + esc(projectId) + '" data-path="' + esc(issue.path) + '"';
+  const states = Array.isArray(workStates) && workStates.length ? workStates : null;
+  const display = resolveIssueWorkDisplay(issue, states);
+  const showStateSelect = Boolean(states && (states.length > 1 || display.deleted || states[0]?.id !== 'in-progress'));
+  let stateControl = '';
+  if (showStateSelect) {
+    const options = [];
+    if (display.deleted) {
+      options.push('<option value="' + esc(display.stateId) + '" selected>' + esc(t('overlays.workStates.removedOption', { label: display.label })) + '</option>');
+    }
+    for (const item of states) {
+      if (!item?.id || !item?.label) continue;
+      options.push('<option value="' + esc(item.id) + '"' + (!display.deleted && item.id === display.stateId ? ' selected' : '') + '>' + esc(item.label) + '</option>');
+    }
+    stateControl = '<select class="dock-work-state-select" data-work-state-select' + target + ' aria-label="' + esc(t('overlays.workStates.switchAria')) + '">' + options.join('') + '</select>';
+  }
+  const clearLabel = showStateSelect ? t('ticketInProgress.clearWorkAction') : t('ticketInProgress.clearAction');
+  const barToneClass = display.tone && display.tone !== 'accent' ? ' overlay-tone-' + esc(display.tone) : '';
+  return '<div class="dock-in-progress' + barToneClass + '" role="group" aria-label="' + esc(t('ticketInProgress.barLabel')) + '">' +
+    '<div class="dock-in-progress-head">' + inProgressBadge(issue, states) + stateControl +
+    (issue.inProgress.updatedAt ? '<small>' + esc(t('ticketInProgress.updatedAt', { time: formatDateTime(issue.inProgress.updatedAt) })) + '</small>' : '') +
+    '<button type="button" class="button" data-work-clear' + target + '>' + esc(clearLabel) + '</button></div>' +
+    '<div class="dock-in-progress-note">' +
+    '<input type="text" data-work-note data-saved-note="' + esc(note) + '" maxlength="' + WORK_NOTE_MAX_LENGTH + '"' +
+    ' aria-label="' + esc(t('ticketInProgress.noteLabel')) + '" placeholder="' + esc(t('ticketInProgress.notePlaceholder')) + '" value="' + esc(note) + '">' +
+    '<button type="button" class="button" data-work-save' + target + '>' + esc(t('ticketInProgress.saveNote')) + '</button>' +
+    '</div></div>';
+}
+
+/**
  * Panel header: type badge + title + icon action group. The back action only
  * shows on narrow screens (CSS-gated); path actions appear once a file is known;
  * ticket-like details (checkProject + checkPath) gain the check-prompt action.
@@ -372,66 +461,114 @@ const updatedLine = mtime => Number.isFinite(mtime) && mtime > 0
   ? '<small>' + esc(t('common.updatedAt', { date: formatDate(mtime) })) + '</small>'
   : '';
 
-export function assessmentStarsLabel(stars) {
-  return t(Number(stars) === 1 ? 'assessment.stars' : 'assessment.starsPlural', { count: stars });
-}
+const normalizeOverlayTone = tone => (typeof tone === 'string' && OVERLAY_TONES.includes(tone) ? tone : 'neutral');
 
-export function assessmentStarsMarkup(stars) {
-  return '<span class="badge assessment-stars"><span aria-hidden="true">' + '★'.repeat(stars) + '</span> ' +
-    esc(assessmentStarsLabel(stars)) + '</span>';
-}
-
-export function assessmentRiskMarkup(risk) {
-  const tone = { low: 'green', medium: 'amber', high: 'amber', critical: 'red' }[risk];
-  return '<span class="badge ' + esc(tone) + '">' + esc(t('assessment.risk.' + risk)) + '</span>';
-}
-
-export function ticketAssessmentDetailMarkup({ issue, featureAssessment, showAssessment = true } = {}) {
-  if (!showAssessment || issue?.kind !== 'implementation') return '';
-  const label = key => esc(t('assessment.detail.' + key));
-  const heading = '<h3>' + label('title') + '</h3>';
-  if (issue.assessmentStale) {
-    return '<section class="dock-ticket-assessment">' + heading +
-      '<p class="dock-raw" role="status">' + esc(t('assessment.staleTicket')) + '</p></section>';
+/**
+ * Render the top interactive overlay bar (currently the local in-progress work
+ * bar) only when its owning overlay layer is enabled and the ticket carries an
+ * active interactive overlay.
+ */
+export function dockInteractiveMarkup({ projectId = '', issue, overlayPrefs = {}, overlayLayers = [], workStates = null, showQuickMark = false } = {}) {
+  if (!issue || !isOverlayLayerEnabled('in-progress', overlayPrefs, overlayLayers)) return '';
+  const interactive = issue.overlays?.['in-progress']?.dockInteractive;
+  if (interactive && interactive.kind === 'in-progress' && interactive.active) {
+    return inProgressBarMarkup({
+      projectId,
+      workStates,
+      issue: {
+        ...issue,
+        inProgress: issue.inProgress ?? {
+          state: interactive.stateId || 'in-progress',
+          label: interactive.label,
+          tone: interactive.tone,
+          note: interactive.note ?? '',
+          updatedAt: interactive.updatedAt ?? '',
+          source: 'manual',
+        },
+      },
+    });
   }
-  const assessment = issue.assessment;
-  if (!assessment || !featureAssessment?.assessedAt) return '';
-  const { dimensions, score, stars, rationale } = assessment.difficulty;
-  const textLine = (key, text) => '<h4>' + label(key) + '</h4><p class="dock-raw">' + esc(text) + '</p>';
-  const textList = (key, list, tag) => '<h4>' + label(key) + '</h4><' + tag + ' class="dock-assessment-list">' +
-    list.map(value => '<li class="dock-raw">' + esc(value) + '</li>').join('') + '</' + tag + '>';
-  return '<section class="dock-ticket-assessment">' + heading +
-    '<p class="dock-raw">' + label('assessedAt') + ' <time datetime="' + esc(featureAssessment.assessedAt) + '">' + esc(featureAssessment.assessedAt) + '</time></p>' +
-    '<div class="dock-status-row">' + assessmentStarsMarkup(stars) +
-    '<span class="badge">' + esc(t('assessment.detail.score', { score })) + '</span></div>' +
-    '<dl class="dock-assessment-dimensions">' + ['scope', 'logic', 'uncertainty', 'compatibility', 'verification'].map(key =>
-      '<div><dt>' + label('dimensions.' + key) + '</dt><dd>' + esc(dimensions[key]) + ' / 2</dd></div>').join('') + '</dl>' +
-    textLine('difficultyReason', rationale) +
-    '<div class="dock-status-row">' + assessmentRiskMarkup(assessment.risk) + '</div>' +
-    textLine('riskReason', assessment.riskReason) +
-    textList('capabilities', assessment.capabilities, 'ul') +
-    '<h4>' + label('delivery') + '</h4><div class="dock-status-row">' +
-    '<span class="badge blue">' + esc(t('assessment.visibility.' + assessment.visibility)) + '</span>' +
-    '<span class="badge">' + label(assessment.independentDelivery ? 'independent' : 'dependent') + '</span></div>' +
-    textLine('outcome', assessment.outcome) +
-    textList('manualChecks', assessment.manualChecks, 'ol') +
-    (featureAssessment.status === 'valid' ? '<div class="dock-assessment-checkpoint"><h4>' + label('checkpointTitle') + '</h4>' +
-      '<p>' + label('checkpoint.' + assessment.checkpoint) + '</p><small>' + label('advisoryNote') + '</small></div>' : '') +
-    '</section>';
+  if (isInProgress(issue)) return inProgressBarMarkup({ projectId, issue, workStates });
+  if (showQuickMark && !issue.complete && !issue.cancelled && projectId && issue.path) {
+    const states = Array.isArray(workStates) && workStates.length
+      ? workStates
+      : [{ id: 'in-progress', label: t('ticketInProgress.badge'), tone: 'accent' }];
+    const target = ' data-project="' + esc(projectId) + '" data-path="' + esc(issue.path) + '"';
+    if (states.length === 1) {
+      return '<div class="dock-work-quick">' +
+        '<button type="button" class="button" data-work-quick-set="' + esc(states[0].id) + '"' + target + '>' +
+        esc(t('contextMenu.setWorkState', { state: states[0].label })) + '</button></div>';
+    }
+    const opts = '<option value="">' + esc(t('overlays.workStates.quickMarkPlaceholder')) + '</option>' +
+      states.map(item => '<option value="' + esc(item.id) + '">' + esc(item.label) + '</option>').join('');
+    return '<div class="dock-work-quick">' +
+      '<select class="dock-work-state-select" data-work-state-quick' + target + ' aria-label="' + esc(t('overlays.workStates.quickMarkPlaceholder')) + '">' +
+      opts + '</select></div>';
+  }
+  return '';
+}
+
+/**
+ * Generic declarative renderer for read-only overlay sections (`dockSections`)
+ * across all enabled overlay layers. Renders only plain-text primitives:
+ * section heading, optional status notice, key-value rows (`kv`), bulleted or
+ * ordered lists (`list`), and optional footnote.
+ */
+export function dockOverlaySectionsMarkup({ issue, overlayPrefs = {}, overlayLayers = [] } = {}) {
+  const overlays = issue?.overlays;
+  if (!overlays || typeof overlays !== 'object' || Array.isArray(overlays)) return '';
+  const orderedIds = [];
+  for (const layer of overlayLayers ?? []) {
+    if (layer?.id && !orderedIds.includes(layer.id)) orderedIds.push(layer.id);
+  }
+  for (const id of Object.keys(overlays)) {
+    if (id && !orderedIds.includes(id)) orderedIds.push(id);
+  }
+
+  const blocks = [];
+  for (const layerId of orderedIds) {
+    if (!isOverlayLayerEnabled(layerId, overlayPrefs, overlayLayers)) continue;
+    const sections = overlays[layerId]?.dockSections;
+    if (!Array.isArray(sections) || !sections.length) continue;
+    for (const section of sections) {
+      if (!section || typeof section !== 'object' || !section.title) continue;
+      const parts = ['<h3>' + esc(section.title) + '</h3>'];
+      if (section.notice?.text) {
+        const tone = normalizeOverlayTone(section.notice.tone);
+        parts.push('<p class="dock-overlay-notice overlay-tone-' + esc(tone) + '" role="status">' + esc(section.notice.text) + '</p>');
+      }
+      if (Array.isArray(section.kv) && section.kv.length) {
+        parts.push('<dl class="dock-overlay-kv">' + section.kv.map(row => {
+          if (!row?.label || !row?.value) return '';
+          const valueHtml = row.tone
+            ? '<span class="badge overlay-tone-' + esc(normalizeOverlayTone(row.tone)) + '">' + esc(row.value) + '</span>'
+            : esc(row.value);
+          return '<div><dt>' + esc(row.label) + '</dt><dd>' + valueHtml + '</dd></div>';
+        }).join('') + '</dl>');
+      }
+      if (Array.isArray(section.list) && section.list.length) {
+        const tag = section.ordered ? 'ol' : 'ul';
+        parts.push('<' + tag + ' class="dock-overlay-list">' +
+          section.list.map(item => '<li class="dock-raw">' + esc(item) + '</li>').join('') +
+          '</' + tag + '>');
+      }
+      if (section.footnote) {
+        parts.push('<small class="dock-overlay-footnote">' + esc(section.footnote) + '</small>');
+      }
+      blocks.push('<section class="dock-overlay-section" data-overlay-layer="' + esc(layerId) + '">' + parts.join('') + '</section>');
+    }
+  }
+  return blocks.join('');
 }
 
 /**
  * Issue detail body: status, the shared current-action judgment with its
  * per-reason lines (plus the raw dependency clause for checking tickets),
  * the human acceptance editor and result buttons, the inline confirm bar,
- * blockers, acceptance-checkbox progress, and the rendered source.
- * `blockerRecords` pairs each blocker id with its catalog record (null when
- * the ticket is missing) so every dependency can be linked and labeled
- * without re-walking the catalog; `siblings` is the feature's ticket list,
- * used to name each waiting prerequisite's title and state. Unparsed blocker
- * text only shows when the catalog flagged the dependency as unresolved.
+ * generic overlay sections, blockers, acceptance-checkbox progress, and the
+ * rendered source.
  */
-export function issueDetailMarkup({ projectId = '', issue, blockerRecords = [], siblings = [], statuses = {}, html = '', canAccept = false, featureAssessment, showAssessment = true } = {}) {
+export function issueDetailMarkup({ projectId = '', issue, blockerRecords = [], siblings = [], statuses = {}, html = '', canAccept = false, overlayPrefs = {}, overlayLayers = [], workStates = null, showQuickMark = false } = {}) {
   if (!issue) return '';
   const meta = issueStatusMeta(issue, statuses);
   const rawStatus = statuses[issue.canonicalStatus] || statuses[issue.status] || issue.status || t('common.unrecorded');
@@ -543,14 +680,18 @@ export function issueDetailMarkup({ projectId = '', issue, blockerRecords = [], 
       '<button type="button" class="button" data-accept-ticket data-accept-action="reopen">' + esc(t('dock.reopen')) + '</button>' +
       '</div>';
 
+  const workEnabled = isOverlayLayerEnabled('in-progress', overlayPrefs, overlayLayers);
+  // The interactive overlay bar leads the detail; its own slot lets the app
+  // refresh or hide it when its layer is toggled without re-rendering the rest.
   return '<div class="dock-detail">' +
+    '<div class="dock-work-slot" data-work-state="' + esc(workEnabled ? workStateSignature(issue) : '') + '">' + dockInteractiveMarkup({ projectId, issue, overlayPrefs, overlayLayers, workStates, showQuickMark }) + '</div>' +
     detailSection(t('dock.statusSection'), statusRow) +
     judgmentSection +
     requestSection +
     acceptanceRequestSection +
     acceptanceEditor +
     humanResultActions +
-    '<div class="dock-assessment-slot">' + ticketAssessmentDetailMarkup({ issue, featureAssessment, showAssessment }) + '</div>' +
+    '<div class="dock-overlay-sections-slot">' + dockOverlaySectionsMarkup({ issue, overlayPrefs, overlayLayers }) + '</div>' +
     detailSection(t('dock.blockersSection'), blockersInner) +
     detailSection(t('dock.criteriaSection'), criteriaInner) +
     progressSection +
@@ -805,6 +946,7 @@ export function decisionRecords(projects = []) {
     ...(project.features ?? []).flatMap(feature => (feature.decisions ?? []).map(part => ({ project, name: feature.name, part, path: part.path,
       time: (part.path === feature.map?.path ? feature.map?.mtime : feature.spec?.mtime) || feature.mtime }))),
     ...(project.adrs ?? []).map(entry => ({ project, name: entry.name, path: entry.path, time: entry.mtime })),
+    ...(project.outOfScope ?? []).map(entry => ({ project, name: entry.name, path: entry.path, time: entry.mtime, kind: 'outOfScope' })),
   ]);
   const dated = [], undated = [];
   for (const item of records) {
@@ -848,8 +990,11 @@ export function groupDecisionsByProject(records = []) {
 function decisionCardMarkup(item) {
   const projectId = item.project?.id ?? '';
   const selectAttrs = 'data-doc="' + esc(item.path) + '" data-project="' + esc(projectId) + '"';
+  const kindBadge = item.kind === 'outOfScope'
+    ? '<span class="badge amber">' + esc(t('decisions.outOfScopeBadge')) + '</span>'
+    : '';
   return '<article class="panel decision" data-ctx-doc="' + esc(item.path) + '" data-ctx-project="' + esc(projectId) + '">' +
-    '<div class="section-title"><div><small>' + esc(decisionTimeLabel(item)) + '</small>' +
+    '<div class="section-title"><div><div class="decision-meta"><small>' + esc(decisionTimeLabel(item)) + '</small>' + kindBadge + '</div>' +
     '<h3><button type="button" class="link" ' + selectAttrs + '>' + esc(item.name) + '</button></h3></div>' +
     '<button type="button" class="button" ' + selectAttrs + '>' + esc(t('common.openOriginal')) + '</button></div>' +
     (item.part

@@ -16,6 +16,7 @@ const ROOT_PUBLIC_FILES = [
   'LICENSE',
   'README.md',
   'README.zh-CN.md',
+  'app-update.mjs',
   'catalog.mjs',
   'demo-project.mjs',
   'electron-builder.yml',
@@ -30,6 +31,8 @@ const ROOT_PUBLIC_FILES = [
   'skills.mjs',
   'start-matt-deck.bat',
   'ticket-assessment.mjs',
+  'ticket-overlay.mjs',
+  'ticket-overlay-protocol.mjs',
 ];
 
 function writeFixtureFile(root, relative, content = `content of ${relative}\n`) {

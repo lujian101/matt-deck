@@ -28,6 +28,21 @@ export function desktopSettingsPathFor(dir) {
   return path.join(dir, 'desktop-settings.json');
 }
 
+/** The workbench-local in-progress overlay of tickets; kept apart from the registration config. */
+export function ticketOverlayPathFor(dir) {
+  return path.join(dir, 'ticket-overlay.json');
+}
+
+/** Workbench-local custom read-only overlay directory (kept in app data, never inside a project). */
+export function localOverlaysDirFor(dir) {
+  return path.join(dir, 'overlays');
+}
+
+/** Directory where downloaded update installers are cached and verified. */
+export function updatesDirFor(dir) {
+  return path.join(dir, 'updates');
+}
+
 export async function ensureDataDir(dir) {
   await fs.mkdir(dir, { recursive: true });
   return dir;
@@ -99,7 +114,18 @@ function normalizeDesktopSettings(parsed) {
   // Only a real boolean counts as a choice; anything else falls back to the
   // platform default in resolveCloseBehavior.
   if ('closeToTray' in merged && typeof merged.closeToTray !== 'boolean') delete merged.closeToTray;
+  if ('autoCheckUpdates' in merged && typeof merged.autoCheckUpdates !== 'boolean') delete merged.autoCheckUpdates;
+  if ('skippedUpdateVersion' in merged) {
+    const raw = typeof merged.skippedUpdateVersion === 'string' ? merged.skippedUpdateVersion.trim() : '';
+    if (raw && raw.length <= 64) merged.skippedUpdateVersion = raw;
+    else delete merged.skippedUpdateVersion;
+  }
   return merged;
+}
+
+/** Effective automatic update-check setting (enabled by default). */
+export function resolveAutoCheckUpdates({ autoCheckUpdates } = {}) {
+  return typeof autoCheckUpdates === 'boolean' ? autoCheckUpdates : true;
 }
 
 /**

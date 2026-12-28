@@ -144,6 +144,48 @@ function chineseDemoFiles() {
 
 人工验收事项：在桌面版清单页执行一次导出，核对生成文件与页面清单条目一致后登记验收结论。
 `,
+    '.scratch/reading-list/overlays/sprint-plan.json': JSON.stringify({
+      schemaVersion: 1,
+      id: 'sprint-plan',
+      label: '迭代排期',
+      defaultEnabled: true,
+      tickets: {
+        'issues/02-render-reading-list.md': {
+          active: { label: '本周重点', tone: 'info' },
+          badges: [
+            { label: 'P0', tone: 'danger' },
+            { label: '预计 2h', tone: 'neutral' },
+          ],
+          tooltipLines: ['示例自定义附加层：直接放 JSON 即可展示，无需修改工作台代码'],
+          dockSections: [
+            {
+              title: '迭代排期（自定义附加层样例）',
+              kv: [
+                { label: '优先级', value: 'P0', tone: 'danger' },
+                { label: '预计耗时', value: '2 小时' },
+                { label: '目标窗口', value: '本周五前', tone: 'info' },
+              ],
+              list: ['先验证状态筛选与空清单兜底', '确认窄屏下不出现横向滚动'],
+              footnote: '由 .scratch/reading-list/overlays/sprint-plan.json 自动加载',
+            },
+          ],
+        },
+        'issues/03-export-reading-list.md': {
+          badges: [
+            { label: '待现场核对', tone: 'warn' },
+          ],
+          dockSections: [
+            {
+              title: '迭代排期（自定义附加层样例）',
+              kv: [
+                { label: '优先级', value: 'P1', tone: 'warn' },
+                { label: '核对人', value: '产品负责人' },
+              ],
+            },
+          ],
+        },
+      },
+    }, null, 2) + '\n',
     '.scratch/library-search/map.md': `# 摸清书目搜索的交互方向
 
 ## 目标
@@ -481,6 +523,48 @@ Provide a personal reading list in the app: readers can add books, mark reading 
 
 Manual check: export once from the desktop reading list view, confirm the generated file matches the on-screen entries, and record the acceptance result.
 `,
+    '.scratch/reading-list/overlays/sprint-plan.json': JSON.stringify({
+      schemaVersion: 1,
+      id: 'sprint-plan',
+      label: 'Sprint Plan',
+      defaultEnabled: true,
+      tickets: {
+        'issues/02-render-reading-list.md': {
+          active: { label: 'This week', tone: 'info' },
+          badges: [
+            { label: 'P0', tone: 'danger' },
+            { label: 'Est. 2h', tone: 'neutral' },
+          ],
+          tooltipLines: ['Sample declarative overlay JSON — drop in overlays/ with zero code changes'],
+          dockSections: [
+            {
+              title: 'Sprint Plan (Custom Overlay Sample)',
+              kv: [
+                { label: 'Priority', value: 'P0', tone: 'danger' },
+                { label: 'Estimate', value: '2 hours' },
+                { label: 'Target', value: 'Before Friday', tone: 'info' },
+              ],
+              list: ['Verify status filter and empty-state copy', 'Confirm zero horizontal overflow on narrow viewports'],
+              footnote: 'Auto-discovered from .scratch/reading-list/overlays/sprint-plan.json',
+            },
+          ],
+        },
+        'issues/03-export-reading-list.md': {
+          badges: [
+            { label: 'Manual check', tone: 'warn' },
+          ],
+          dockSections: [
+            {
+              title: 'Sprint Plan (Custom Overlay Sample)',
+              kv: [
+                { label: 'Priority', value: 'P1', tone: 'warn' },
+                { label: 'Reviewer', value: 'Product owner' },
+              ],
+            },
+          ],
+        },
+      },
+    }, null, 2) + '\n',
     '.scratch/library-search/map.md': `# Explore book search interaction directions
 
 ## Goal
