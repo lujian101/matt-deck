@@ -3,6 +3,9 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('matt', {
   acceptTicket: input => ipcRenderer.invoke('matt:accept-ticket', input),
   setHumanAcceptance: input => ipcRenderer.invoke('matt:set-human-acceptance', input),
+  setOverlayMark: input => ipcRenderer.invoke('matt:set-overlay-mark', input),
+  previewLegacyOverlayMigration: input => ipcRenderer.invoke('matt:preview-legacy-overlay-migration', input),
+  exportLegacyOverlayMigration: input => ipcRenderer.invoke('matt:export-legacy-overlay-migration', input),
   onProjectsChanged: listener => {
     if (typeof listener !== 'function') return () => {};
     const wrapped = () => listener();
@@ -16,8 +19,6 @@ contextBridge.exposeInMainWorld('matt', {
   revealFile: targetPath => ipcRenderer.invoke('matt:reveal-file', targetPath),
   openFile: targetPath => ipcRenderer.invoke('matt:open-file', targetPath),
   openTerminal: targetPath => ipcRenderer.invoke('matt:open-terminal', targetPath),
-  openLocalOverlaysDir: projectId => ipcRenderer.invoke('matt:open-local-overlays-dir', projectId),
-  getLocalOverlaysDir: projectId => ipcRenderer.invoke('matt:local-overlays-dir', projectId),
   getSkillsCliStatus: () => ipcRenderer.invoke('matt:skills-cli-status'),
   runSkillsCli: input => ipcRenderer.invoke('matt:skills-cli-run', input),
   cancelSkillsCli: jobId => ipcRenderer.invoke('matt:skills-cli-cancel', jobId),

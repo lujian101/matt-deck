@@ -116,13 +116,10 @@ describe('registered directory links: the whole scan', () => {
     assert.deepEqual(catalog.resolvedDirs, {
       inbox: '.agentic-dev/inbox',
       bugs: '.agentic-dev/bugs',
-      tasks: '.agentic-dev/tasks',
-      taskBoard: '.agentic-dev/tasks/_taskboard.md',
       knowledge: ['.agentic-dev/knowledge', '.agentic-dev/logs', 'docs/research'],
     });
-    assert.equal(catalog.taskBoard.path, '.agentic-dev/tasks/_taskboard.md');
-    assert.equal(catalog.taskBoard.rows[0].progress.title, '挂载内特性进度', 'the progress file is read through the mount');
-    assert.deepEqual(catalog.progressFiles.map(file => [file.path, file.title]), [['.agentic-dev/tasks/feat/progress.md', '挂载内特性进度']]);
+    assert.equal('taskBoard' in catalog, false, 'task boards behind mounts are not parsed');
+    assert.equal('progressFiles' in catalog, false, 'progress files behind mounts are not tracked');
     assert.deepEqual(catalog.knowledge, { tickets: [], knowledgeCount: 2, logCount: 1 });
     assert.equal(JSON.stringify(withoutRegistration(catalog)).includes(MARKER), false, 'no real path outside the project is reported');
   }));
@@ -233,10 +230,8 @@ describe('registered directory links: the registration in effect during a save',
     assert.deepEqual((await edit({ documents: ['docs/research/r.md'] })).documents, ['docs/research/r.md']);
     await assert.rejects(() => edit({ allowedLinks: [], documents: ['docs/GLOSSARY.md'] }), outsideError, 'a cleared registration applies at once');
     await edit({ allowedLinks: ['docs'] });
-    await assert.rejects(() => edit({ dirs: { knowledge: ['docs/research', '.agentic-dev/logs'] } }), outsideError, 'a knowledge source outside the registration is refused as a whole');
-    assert.deepEqual((await edit({ allowedLinks: ['.agentic-dev', 'docs'], dirs: { knowledge: ['docs/research', '.agentic-dev/logs'] } })).dirs, {
-      knowledge: ['docs/research', '.agentic-dev/logs'],
-    });
+    const legacyDirsEdit = await edit({ dirs: { knowledge: ['docs/research', '.agentic-dev/logs'] } });
+    assert.equal('dirs' in legacyDirsEdit, false, 'legacy dirs mappings are ignored and dropped');
   }));
 
   it('merges a hand-edited registration leniently and keeps the stored list when a save names none', async () => withMountedProject(async ({ root }) => {

@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { uiIcon } from '../public/icons.mjs';
 import { buildAssessmentOverlay } from '../ticket-overlay-protocol.mjs';
 import {
-  dockInteractiveMarkup,
   dockOverlaySectionsMarkup,
 } from '../public/dock.mjs';
 import {
@@ -31,7 +30,6 @@ import {
   encodeDetailSegment,
   groupDecisionsByProject,
   inboxDetailMarkup,
-  inProgressBarMarkup,
   issueDetailMarkup,
   isRecordDetailType,
   matchesDetailSelection,
@@ -42,11 +40,8 @@ import {
   skillNodeDetailMarkup,
   writeDockPrefs,
   writeGraphCollapsed,
-  workStateSignature,
-  WORK_NOTE_MAX_LENGTH,
 } from '../public/dock.mjs';
 import { getLocale, setLocale } from '../public/i18n.mjs';
-import { TICKET_NOTE_MAX_LENGTH } from '../ticket-overlay.mjs';
 
 const previousLocale = getLocale();
 test.beforeEach(() => { setLocale('zh-CN'); });
@@ -206,7 +201,7 @@ test('dockHeaderMarkup renders badge, title, and the full action group under str
   assert.ok(html.includes('文档'), 'type label');
   assert.ok(html.includes('实施票 &lt;script&gt;'), 'title is escaped');
   assert.ok(!html.includes('<script>alert'), 'no raw HTML injection');
-  for (const marker of ['data-dock-back', 'data-copy=".scratch/demo/issues/01.md"', 'data-copy="C:/Projects/matt-deck/.scratch/demo/issues/01.md"', 'data-dock-open="C:/Projects/matt-deck/.scratch/demo/issues/01.md"', 'data-dock-collapse', 'data-dock-clear']) {
+  for (const marker of ['data-dock-back', 'data-copy=".scratch/demo/issues/01.md"', 'data-copy="C:/Projects/matt-deck/.scratch/demo/issues/01.md"', 'data-dock-open="C:/Projects/matt-deck/.scratch/demo/issues/01.md"', 'data-dock-reveal="C:/Projects/matt-deck/.scratch/demo/issues/01.md"', 'data-dock-collapse', 'data-dock-clear']) {
     assert.ok(html.includes(marker), 'missing action: ' + marker);
   }
   assert.ok(html.includes('aria-label="复制相对路径"'));
@@ -218,6 +213,7 @@ test('dockHeaderMarkup renders badge, title, and the full action group under str
   assert.ok(html.includes('<span>.scratch/demo/issues/01.md</span>'), 'the path line shows the relative path in words');
   assert.ok(html.includes('data-copy="C:/Projects/matt-deck/.scratch/demo/issues/01.md" title="复制路径：C:/Projects/matt-deck/.scratch/demo/issues/01.md"'), 'one click on the path line copies the absolute path');
   assert.ok(html.includes('aria-label="打开原文"'));
+  assert.ok(html.includes('aria-label="打开所在目录"'));
   assert.ok(html.includes('aria-label="折叠面板"'));
   assert.ok(html.includes('aria-label="取消选中"'));
   assert.ok(html.includes('aria-label="返回列表"'));
@@ -228,6 +224,7 @@ test('dockHeaderMarkup omits path actions when no file is available', () => {
   const html = dockHeaderMarkup({ typeLabel: '文档', title: '读取中' });
   assert.ok(!html.includes('data-copy'), 'no copy actions without a file');
   assert.ok(!html.includes('data-dock-open'), 'no open action without a file');
+  assert.ok(!html.includes('data-dock-reveal'), 'no reveal action without a file');
   assert.ok(html.includes('data-dock-clear'), 'clear selection stays available');
   assert.equal(CSP_VIOLATION.test(html), false);
 });
@@ -671,14 +668,10 @@ test('ticket detail renders declarative overlay sections as plain text and keeps
   assert.match(desktop, /class="dock-overlay-section"/);
 });
 
-test('generic dock overlay renderer toggles read-only sections and interactive bar per layer without touching native controls', () => {
+test('generic dock overlay renderer toggles read-only sections per layer without touching native controls or emitting legacy work bars', () => {
   const issue = makeIssue({
     sourceRevision: 'abc',
-    inProgress: { state: 'in-progress', note: '联调 <note>', updatedAt: '2026-12-26T04:00:00Z', source: 'manual' },
     overlays: {
-      'in-progress': {
-        dockInteractive: { kind: 'in-progress', active: true, label: '开发中', tone: 'accent', note: '联调 <note>', updatedAt: '2026-12-26T04:00:00Z', maxLength: 200 },
-      },
       'custom-layer': {
         dockSections: [{
           title: '自定义区块 <title>',
@@ -692,12 +685,11 @@ test('generic dock overlay renderer toggles read-only sections and interactive b
     },
   });
   const layers = [
-    { id: 'in-progress', label: '开发中标记', defaultEnabled: true },
-    { id: 'custom-layer', label: '自定义层', defaultEnabled: true },
+    { id: 'custom-layer', label: '自定义层', defaultEnabled: true, source: 'project' },
   ];
 
   const allOn = issueDetailMarkup({ projectId: 'p1', issue, canAccept: true, overlayLayers: layers });
-  assert.match(allOn, /class="dock-in-progress"/);
+  assert.doesNotMatch(allOn, /class="dock-in-progress"|class="dock-work-slot"/);
   assert.match(allOn, /自定义区块 &lt;title&gt;/);
   assert.match(allOn, /提示信息 &lt;warn&gt;/);
   assert.match(allOn, /<ol class="dock-overlay-list">/);
@@ -705,15 +697,8 @@ test('generic dock overlay renderer toggles read-only sections and interactive b
   assert.match(allOn, /data-save-human-acceptance/);
 
   const customOff = issueDetailMarkup({ projectId: 'p1', issue, canAccept: true, overlayLayers: layers, overlayPrefs: { 'custom-layer': false } });
-  assert.match(customOff, /class="dock-in-progress"/);
   assert.doesNotMatch(customOff, /class="dock-overlay-section"|自定义区块/);
   assert.match(customOff, /data-save-human-acceptance/);
-
-  const workOff = issueDetailMarkup({ projectId: 'p1', issue, canAccept: true, overlayLayers: layers, overlayPrefs: { 'in-progress': false } });
-  assert.doesNotMatch(workOff, /class="dock-in-progress"/);
-  assert.match(workOff, /自定义区块 &lt;title&gt;/);
-  assert.match(workOff, /data-save-human-acceptance/);
-  assert.equal(dockInteractiveMarkup({ projectId: 'p1', issue, overlayLayers: layers, overlayPrefs: { 'in-progress': false } }), '');
   assert.equal(dockOverlaySectionsMarkup({ issue, overlayLayers: layers, overlayPrefs: { 'custom-layer': false } }), '');
 
   // English backend projection renders English overlay sections cleanly.
@@ -857,6 +842,32 @@ test('issueDetailMarkup shows the human requirement for waiting tickets and flag
     html: '',
   });
   assert.ok(!actionable.includes('人工要求'), 'actionable tickets carry no requirement section');
+});
+
+test('recorded tickets show the status review prompt without a fake human request', () => {
+  const openRecorded = issueDetailMarkup({
+    projectId: 'proj-1',
+    issue: makeIssue({ status: 'open', canonicalStatus: 'open', hasImplementationRecord: true, actionable: false }),
+    blockerRecords: [],
+    siblings: [],
+    statuses: {},
+    html: '',
+  });
+  assert.ok(openRecorded.includes('<span class="badge amber">状态待核对</span>'));
+  assert.ok(openRecorded.includes('正文已有实施或验收记录，状态仍为「open」，请核对是否未回写'));
+  assert.ok(!openRecorded.includes('人工要求'), 'status review is not rendered as a written human request');
+  assert.ok(!openRecorded.includes('记录中未说明具体要求'));
+
+  const humanRecorded = issueDetailMarkup({
+    projectId: 'proj-1',
+    issue: makeIssue({ status: 'ready-for-human', canonicalStatus: 'ready-for-human', hasImplementationRecord: true, ready: true, actionable: false }),
+    blockerRecords: [],
+    siblings: [],
+    statuses: {},
+    html: '',
+  });
+  assert.ok(humanRecorded.includes('<span class="badge amber">已有实施记录</span>'));
+  assert.ok(humanRecorded.includes('正文已有实施或验收记录，待人工验收或确认'));
 });
 
 test('issueDetailMarkup shows the type badge and division of labor in the status row', () => {
@@ -1594,82 +1605,16 @@ test('docTocMarkup follows the active locale for its label', () => {
   assert.ok(zh.includes('<span class="doc-toc-label">本文大纲</span>'));
 });
 
-const workState = (note, updatedAt = '2026-12-26T04:00:00.000Z') => ({ state: 'in-progress', note, updatedAt, source: 'manual' });
-const EMPTY_WORK_SLOT = '<div class="dock-work-slot" data-work-state=""></div>';
-
-test('ticket detail shows the in-progress bar only while the ticket carries the work state, ahead of every section', () => {
+test('ticket detail opens straight on its native status section without legacy in-progress bars', () => {
   const plain = makeIssue({ sourceRevision: 'abc', acceptance: true });
-  const marked = { ...plain, inProgress: workState('ZCode 会话 A') };
+  const withLegacyField = { ...plain, inProgress: { state: 'in-progress', note: 'ZCode 会话 A', updatedAt: '2026-12-26T04:00:00.000Z', source: 'manual' } };
 
-  const without = issueDetailMarkup({ projectId: 'p1', issue: plain, canAccept: true });
-  assert.ok(without.startsWith('<div class="dock-detail">' + EMPTY_WORK_SLOT + '<section class="dock-section">'), 'an unmarked ticket opens straight on its status section');
-  assert.doesNotMatch(without, /dock-in-progress|data-work-note|data-work-save|data-work-clear/, 'an unmarked ticket spends no space on the bar');
-  assert.match(without, /class="dock-acceptance-editor"/, 'the acceptance controls are untouched');
-
-  const withBar = issueDetailMarkup({ projectId: 'p1', issue: marked, canAccept: true });
-  const head = withBar.slice(0, withBar.indexOf('<section class="dock-section">'));
-  assert.ok(head.startsWith('<div class="dock-detail"><div class="dock-work-slot" data-work-state="{&quot;state&quot;:&quot;in-progress&quot;'), 'the slot records the state it rendered from');
-  assert.ok(head.includes('<div class="dock-in-progress" role="group" aria-label="开发中状态">'));
-  assert.ok(head.includes('<span class="badge in-progress">开发中</span>'));
-  assert.match(head, /<small>更新于 [^<]+<\/small>/, 'the time of the last change is shown');
-  assert.ok(head.includes('<button type="button" class="button" data-work-clear data-project="p1" data-path=".scratch/demo/issues/02-retry.md">取消开发中</button>'));
-  assert.ok(head.includes('<input type="text" data-work-note data-saved-note="ZCode 会话 A" maxlength="200" aria-label="开发备注" placeholder="一行备注，如所用工具或会话名称（可选）" value="ZCode 会话 A">'));
-  assert.ok(head.includes('<button type="button" class="button" data-work-save data-project="p1" data-path=".scratch/demo/issues/02-retry.md">保存备注</button>'));
-  assert.equal(WORK_NOTE_MAX_LENGTH, TICKET_NOTE_MAX_LENGTH, 'the editor accepts exactly as much as the store keeps');
-  // The bar sits above the status section and stays apart from the acceptance editor.
-  assert.ok(withBar.indexOf('dock-in-progress') < withBar.indexOf('<section class="dock-section">'));
-  assert.ok(withBar.indexOf('dock-in-progress') < withBar.indexOf('dock-acceptance-editor'));
-  assert.doesNotMatch(head, /data-human-acceptance|data-accept-ticket|data-action-note/, 'no acceptance control lives in the bar');
-  assert.equal(/\sstyle=|\son[a-z]+="/i.test(withBar), false, 'no inline styles or handlers');
-
-  // Settled tickets never show a bar, even with a stale state still attached.
-  for (const settled of [{ complete: true }, { cancelled: true }]) {
-    const html = issueDetailMarkup({ projectId: 'p1', issue: { ...marked, ...settled }, canAccept: true });
-    assert.ok(html.startsWith('<div class="dock-detail">' + EMPTY_WORK_SLOT), 'a settled ticket opens on an empty slot');
-    assert.doesNotMatch(html, /dock-in-progress|ZCode/);
+  for (const issue of [plain, withLegacyField]) {
+    const html = issueDetailMarkup({ projectId: 'p1', issue, canAccept: true });
+    assert.ok(html.startsWith('<div class="dock-detail"><section class="dock-section">'), 'opens straight on status section');
+    assert.doesNotMatch(html, /dock-work-slot|dock-in-progress|data-work-note|data-work-save|data-work-clear/);
+    assert.match(html, /class="dock-acceptance-editor"/, 'acceptance controls are untouched');
   }
-  // Browser mode has no acceptance bridge; the bar is independent of it.
-  const browser = issueDetailMarkup({ projectId: 'p1', issue: marked });
-  assert.match(browser, /class="dock-in-progress"/);
-  assert.doesNotMatch(browser, /dock-acceptance-editor|data-accept-ticket/);
-});
-
-test('the work note reaches the in-progress bar as escaped text only, whatever it contains', () => {
-  const hostile = '<img src=x onerror="alert(1)"> <script>alert(2)</script> "q" \'a\' & b';
-  const html = issueDetailMarkup({ projectId: 'p1', issue: makeIssue({ inProgress: workState(hostile, '') }) });
-  const escaped = hostile.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  assert.equal(html.match(/ data-saved-note="([^"]*)"/)?.[1], escaped, 'the stored baseline is the escaped note');
-  assert.equal(html.match(/ value="([^"]*)"/)?.[1], escaped, 'the input value is the escaped note');
-  assert.equal(html.includes('<img'), false);
-  assert.equal(html.includes('<script'), false);
-  assert.equal(/\sstyle=|\son[a-z]+="/i.test(html), false, 'no inline styles or handlers anywhere');
-  assert.equal(html.includes('更新于'), false, 'a record without a timestamp shows no time');
-});
-
-test('the work state signature tracks exactly what the bar renders from', () => {
-  const issue = makeIssue();
-  assert.equal(workStateSignature(issue), '');
-  assert.equal(workStateSignature(null), '');
-  assert.equal(workStateSignature({ ...issue, complete: true, inProgress: workState('x') }), '', 'a settled ticket has no visible state');
-  const first = workStateSignature({ ...issue, inProgress: workState('a') });
-  assert.equal(workStateSignature({ ...issue, inProgress: { ...workState('a') } }), first, 'equal states share a signature');
-  for (const other of [workState('b'), workState('a', '2026-12-26T05:00:00.000Z'), { ...workState('a'), source: 'external' }]) {
-    assert.notEqual(workStateSignature({ ...issue, inProgress: other }), first);
-  }
-  assert.equal(inProgressBarMarkup({ issue }), '');
-  assert.equal(inProgressBarMarkup({ issue: { ...issue, cancelled: true, inProgress: workState('a') } }), '');
-});
-
-test('the in-progress bar follows the active locale', () => {
-  const issue = makeIssue({ inProgress: workState('note') });
-  setLocale('en');
-  const en = inProgressBarMarkup({ projectId: 'p1', issue });
-  for (const label of ['In progress', 'Updated ', 'Clear in progress', 'aria-label="Work note"', 'Save note']) {
-    assert.ok(en.includes(label), 'missing English bar label ' + label);
-  }
-  assert.doesNotMatch(en, /[\u4e00-\u9fff]/);
-  setLocale('zh-CN');
-  assert.ok(inProgressBarMarkup({ projectId: 'p1', issue }).includes('aria-label="开发中状态"'));
 });
 
 test('decisionRecords and decisionBoardMarkup surface .out-of-scope entries with localized badges under strict CSP', () => {

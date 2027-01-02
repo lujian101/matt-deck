@@ -1,13 +1,17 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, net, protocol, screen, shell,
 } from 'electron';
 import { createRouter, readConfig } from '../routes.mjs';
+import { projectCatalog } from '../catalog.mjs';
 import { resolveSkillRoot } from '../skills.mjs';
 import { getLocale, normalizeLocale, resolveLocale, setLocale, t } from '../public/i18n.mjs';
 import { createDesktopActions } from './actions.mjs';
+import { exportLegacyMigrationBundle, planLegacyOverlayMigration } from './overlay-migration.mjs';
+import { createOverlayStateManager } from './overlay-state.mjs';
 import { createSkillsCliManager } from './skills-cli.mjs';
 import { buildRelaunchArgs, DEBUG_PORT, isDebugActive } from './debug.mjs';
 import { createProtocolHandler, isInternalUrl } from './protocol.mjs';
@@ -16,11 +20,10 @@ import { createProjectsWatcher } from './watcher.mjs';
 import { createAppUpdater } from './updater.mjs';
 import {
   clampWindowBounds, configPathFor, desktopSettingsPathFor, ensureDataDir, loadDesktopSettings,
-  loadDesktopSettingsSync, loadWindowState, localOverlaysDirFor, migrateLegacyConfig, planInitialMaximize, resolveAutoCheckUpdates, resolveDataDir,
-  resolveSavedMaximized, saveDesktopSettings, saveWindowState, saveWindowStateSync, ticketOverlayPathFor,
+  loadDesktopSettingsSync, loadWindowState, migrateLegacyConfig, planInitialMaximize, resolveAutoCheckUpdates, resolveDataDir,
+  resolveSavedMaximized, saveDesktopSettings, saveWindowState, saveWindowStateSync,
   windowStatePathFor,
 } from './store.mjs';
-import { isSafeProjectOverlayId } from '../ticket-overlay-protocol.mjs';
 
 const desktopRoot = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.dirname(desktopRoot);
@@ -65,6 +68,9 @@ let creatingWindow = null;
 let isQuitting = false;
 let hintShown = false;
 let pendingMaximize = false;
+let cachedBuildInfo = undefined;
+let lastTrayUpdateKey = null;
+let notifiedUpdateVersion = null;
 
 // Truth for this session: Chromium parsed the switch at launch. The saved
 // intent in desktop-settings.json only takes effect on the next launch.
@@ -95,15 +101,22 @@ async function start() {
     packaged ? path.join(appRoot, 'build', 'seed-deck.json') : path.join(repoRoot, 'deck.local.json'),
   ].filter(Boolean);
   await migrateLegacyConfig({ configPath, candidates });
-  const localOverlaysDir = localOverlaysDirFor(dataDir);
+  const userOverlaysDir = path.join(os.homedir(), '.matt-deck', 'overlays');
+  const demoRoot = path.join(dataDir, 'demo-project');
+  const overlayStateManager = createOverlayStateManager({
+    readConfigImpl: () => readConfig({ configPath, appRoot, defaultProjectsEnv: '[]' }),
+    userOverlaysDir,
+    demoRoot,
+    getLocale: () => getLocale(),
+  });
   route = createRouter({
     configPath,
     appRoot,
     defaultProjectsEnv: '[]',
     assetRoot,
-    demoRoot: path.join(dataDir, 'demo-project'),
-    ticketOverlayPath: ticketOverlayPathFor(dataDir),
-    localOverlaysDir,
+    demoRoot,
+    userOverlaysDir,
+    pruneOverlayStates: input => overlayStateManager.pruneProjectOverlayStates(input),
     onCatalog: projects => projectsWatcher?.observeCatalog(projects)?.catch(() => {}),
     getDefaultLocale: () => getLocale(),
   });
@@ -116,7 +129,7 @@ async function start() {
     configPath,
     appRoot,
     defaultProjectsEnv: '[]',
-    localOverlaysDir,
+    userOverlaysDir,
     onProjectsChanged: () => {
       if (win && !win.isDestroyed()) win.webContents.send('matt:projects-changed');
     },
@@ -140,8 +153,29 @@ async function start() {
     getSettings: () => desktopSettings,
     patchSettings: patch => patchDesktopSettings(patch),
     onStateChange: nextState => {
-      trayRefresh?.();
+      const trayKey = `${nextState.status}|${nextState.hasBadge}|${nextState.release?.latestVersion ?? ''}|${nextState.autoCheckUpdates}`;
+      if (trayKey !== lastTrayUpdateKey) {
+        lastTrayUpdateKey = trayKey;
+        trayRefresh?.();
+      }
       if (win && !win.isDestroyed()) win.webContents.send('matt:update-state', nextState);
+      const nextVer = nextState.release?.latestVersion ?? null;
+      if (nextState.hasBadge && nextState.status === 'available' && nextVer && nextVer !== notifiedUpdateVersion) {
+        notifiedUpdateVersion = nextVer;
+        try {
+          const note = new Notification({
+            title: t('desktop.notification.updateTitle'),
+            body: t('desktop.notification.updateBody', { version: nextVer }),
+          });
+          note.on('click', () => {
+            void (async () => {
+              await showWindow();
+              if (win && !win.isDestroyed()) win.webContents.send('matt:open-update-dialog', { autoCheck: false });
+            })();
+          });
+          note.show();
+        } catch {}
+      }
     },
     onQuitForInstall: () => {
       isQuitting = true;
@@ -176,7 +210,12 @@ async function start() {
     },
     getLocale: () => getLocale(),
   });
-  registerIpc(desktopActions);
+  registerIpc(desktopActions, overlayStateManager, {
+    configPath,
+    dataDir,
+    userOverlaysDir,
+    demoRoot,
+  });
   buildMenu();
   // macOS: clicking the Dock icon must bring back a hidden or closed window.
   app.on('activate', () => showWindow());
@@ -293,6 +332,7 @@ async function showWindow() {
     }
     if (!win.isVisible()) win.show();
     win.focus();
+    void appUpdater?.checkIfStale?.();
     return;
   }
   if (creatingWindow) {
@@ -300,11 +340,13 @@ async function showWindow() {
     if (win && !win.isDestroyed()) {
       win.show();
       win.focus();
+      void appUpdater?.checkIfStale?.();
     }
     return;
   }
   creatingWindow = createWindow({ reveal: true }).finally(() => { creatingWindow = null; });
   await creatingWindow;
+  void appUpdater?.checkIfStale?.();
 }
 
 function loginSettings() {
@@ -422,7 +464,7 @@ async function toggleDebugMode(checked) {
   }
 }
 
-function registerIpc(desktopActions) {
+function registerIpc(desktopActions, overlayStateManager, { configPath, dataDir, userOverlaysDir, demoRoot } = {}) {
   ipcMain.handle('matt:build-info', () => loadBuildInfo());
   ipcMain.handle('matt:get-locale', () => {
     const preferred = normalizeLocale(desktopSettings.locale) || null;
@@ -456,6 +498,78 @@ function registerIpc(desktopActions) {
       return { ok: false, error: t('desktop.error.unauthorized') };
     }
     return desktopActions.setHumanAcceptance(input);
+  });
+  ipcMain.handle('matt:set-overlay-mark', async (event, input) => {
+    const frame = event.senderFrame;
+    if (!isTrustedSender(event) || frame !== event.sender.mainFrame || !isInternalUrl(frame?.url)) {
+      return { ok: false, code: 'unauthorized', error: t('desktop.error.unauthorized') };
+    }
+    return overlayStateManager.setOverlayMark(input);
+  });
+  async function buildMigrationPlanForProject(input) {
+    const projectId = typeof input?.projectId === 'string' ? input.projectId.trim() : '';
+    if (!projectId) return { ok: false, code: 'invalidIdentity', error: t('desktop.overlay.invalidIdentity') };
+    const config = await readConfig({ configPath, appRoot, defaultProjectsEnv: '[]' });
+    const project = (config?.projects ?? []).find(item => item?.id === projectId);
+    if (!project || typeof project.root !== 'string' || !project.root.trim()) {
+      return { ok: false, code: 'projectNotFound', error: t('desktop.overlay.projectNotFound') };
+    }
+    if (demoRoot && path.resolve(project.root).toLowerCase() === path.resolve(demoRoot).toLowerCase()) {
+      return { ok: false, code: 'demoReadOnly', error: t('desktop.overlay.demoReadOnly') };
+    }
+    const catalog = await projectCatalog(project);
+    if (!catalog || catalog.error) {
+      return { ok: false, code: 'read', error: t('desktop.overlay.saveFailed') };
+    }
+    const plan = await planLegacyOverlayMigration({
+      project,
+      catalog,
+      dataDir,
+      userOverlaysDir,
+      layerId: typeof input?.layerId === 'string' ? input.layerId : undefined,
+      locale: getLocale(),
+    });
+    return { plan, config };
+  }
+  ipcMain.handle('matt:preview-legacy-overlay-migration', async (event, input) => {
+    const frame = event.senderFrame;
+    if (!isTrustedSender(event) || frame !== event.sender.mainFrame || !isInternalUrl(frame?.url)) {
+      return { ok: false, code: 'unauthorized', error: t('desktop.error.unauthorized') };
+    }
+    try {
+      const built = await buildMigrationPlanForProject(input);
+      if (built.ok === false) return built;
+      return built.plan;
+    } catch {
+      return { ok: false, code: 'read', error: t('desktop.overlay.saveFailed') };
+    }
+  });
+  ipcMain.handle('matt:export-legacy-overlay-migration', async (event, input) => {
+    const frame = event.senderFrame;
+    if (!isTrustedSender(event) || frame !== event.sender.mainFrame || !isInternalUrl(frame?.url)) {
+      return { ok: false, code: 'unauthorized', error: t('desktop.error.unauthorized') };
+    }
+    try {
+      const built = await buildMigrationPlanForProject(input);
+      if (built.ok === false) return built;
+      const picked = await dialog.showOpenDialog(win, {
+        title: t('overlays.guide.migrationExportButton'),
+        properties: ['openDirectory', 'createDirectory'],
+        buttonLabel: t('desktop.dialog.pickButton'),
+      });
+      if (picked.canceled || !picked.filePaths?.[0]) {
+        return { ok: false, canceled: true };
+      }
+      const protectedRoots = (built.config?.projects ?? [])
+        .map(item => item?.root)
+        .filter(Boolean);
+      return await exportLegacyMigrationBundle(built.plan, {
+        exportDir: picked.filePaths[0],
+        protectedRoots,
+      });
+    } catch (error) {
+      return { ok: false, code: 'exportFailed', error: error?.message ?? String(error) };
+    }
   });
   ipcMain.handle('matt:pick-folder', async event => {
     if (!isTrustedSender(event)) return null;
@@ -492,33 +606,6 @@ function registerIpc(desktopActions) {
   ipcMain.handle('matt:open-terminal', async (event, targetPath) => {
     if (!isTrustedSender(event)) return { ok: false, error: t('desktop.error.unauthorized') };
     return desktopActions.openTerminal(targetPath);
-  });
-  async function resolveProjectLocalOverlayDir(projectId) {
-    const id = String(projectId ?? '').trim();
-    if (!isSafeProjectOverlayId(id)) return { ok: false, error: t('backend.errors.projectNotFound') };
-    const config = await readConfig({ configPath, appRoot, defaultProjectsEnv: '[]' });
-    if (!(config.projects ?? []).some(item => item.id === id)) {
-      return { ok: false, error: t('backend.errors.projectNotFound') };
-    }
-    return { ok: true, dir: path.join(localOverlaysDir, id) };
-  }
-  ipcMain.handle('matt:local-overlays-dir', async (event, projectId) => {
-    if (!isTrustedSender(event)) return { ok: false, error: t('desktop.error.unauthorized') };
-    return resolveProjectLocalOverlayDir(projectId);
-  });
-  ipcMain.handle('matt:open-local-overlays-dir', async (event, projectId) => {
-    if (!isTrustedSender(event)) return { ok: false, error: t('desktop.error.unauthorized') };
-    const resolved = await resolveProjectLocalOverlayDir(projectId);
-    if (!resolved.ok) return resolved;
-    try {
-      await fs.promises.mkdir(resolved.dir, { recursive: true });
-      projectsWatcher?.refresh?.().catch(() => {});
-      const err = await shell.openPath(resolved.dir);
-      if (err) return { ok: false, error: err };
-      return { ok: true, dir: resolved.dir };
-    } catch (error) {
-      return { ok: false, error: error.message };
-    }
   });
   ipcMain.handle('matt:skills-cli-status', async event => {
     const frame = event.senderFrame;
@@ -576,6 +663,7 @@ function registerIpc(desktopActions) {
   ipcMain.handle('matt:update-skip-version', async (event, version) => {
     if (!isTrustedMainFrame(event)) return { ok: false, error: t('desktop.error.unauthorized') };
     if (!appUpdater) return { ok: false, error: t('desktop.updater.unavailable') };
+    if (typeof version === 'string' && version.trim()) notifiedUpdateVersion = version.trim();
     return appUpdater.skipVersion(version);
   });
   ipcMain.handle('matt:update-open-release-page', async event => {
@@ -591,12 +679,14 @@ function registerIpc(desktopActions) {
  * the UI simply omits the stamp in that case.
  */
 function loadBuildInfo() {
+  if (cachedBuildInfo !== undefined) return cachedBuildInfo;
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(appRoot, 'build', 'build-info.json'), 'utf8'));
-    return typeof parsed.builtAt === 'string' ? { builtAt: parsed.builtAt } : null;
+    cachedBuildInfo = typeof parsed.builtAt === 'string' ? { builtAt: parsed.builtAt } : null;
   } catch {
-    return null;
+    cachedBuildInfo = null;
   }
+  return cachedBuildInfo;
 }
 
 function isTrustedSender(event) {

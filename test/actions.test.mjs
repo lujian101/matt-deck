@@ -5,6 +5,7 @@ import {
   awaitsHumanIssue,
   isActionable,
   issueAction,
+  needsStatusReview,
   parseTicketRef,
   statusToken,
   ticketRef,
@@ -38,6 +39,7 @@ function makeIssue(overrides = {}) {
     cyclic: false,
     progressing: false,
     progressReason: '',
+    hasImplementationRecord: false,
     criteria: { checked: 0, total: 0 },
     ...overrides,
   };
@@ -127,6 +129,47 @@ test('acceptance and decision requests take precedence and read as human actions
   assert.equal(issueAction(makeIssue({ decision: true })).label, '待拍板');
 });
 
+test('recorded tickets with a ready status read as 状态待核对 and leave the actionable list', () => {
+  const issue = makeIssue({ status: 'open', hasImplementationRecord: true });
+  assert.equal(needsStatusReview(issue), true);
+  assert.equal(isActionable(issue), false);
+  const action = issueAction(issue);
+  assert.equal(action.id, 'awaiting-review');
+  assert.equal(action.label, '状态待核对');
+  assert.deepEqual(action.reasons, ['正文已有实施或验收记录，状态仍为「open」，请核对是否未回写']);
+});
+
+test('recorded ready-for-human tickets keep awaiting-human and explain the record', () => {
+  const issue = makeIssue({ status: 'ready-for-human', canonicalStatus: 'ready-for-human', ready: true, hasImplementationRecord: true });
+  const action = issueAction(issue);
+  assert.equal(action.id, 'awaiting-human');
+  assert.deepEqual(action.reasons, [
+    '状态为待人工，需人工先作决定或执行人工步骤',
+    '正文已有实施或验收记录，待人工验收或确认',
+  ]);
+});
+
+test('recorded tickets keep blocked, claimed and progressing states while noting the record', () => {
+  const blocker = makeIssue({ id: '2', name: '前置', complete: true, ready: false });
+  const waiting = makeIssue({ status: 'open', waiting: ['2'], hasImplementationRecord: true });
+  const waitingAction = issueAction(waiting, { issues: [waiting, blocker] });
+  assert.equal(waitingAction.id, 'waiting');
+  assert.equal(waitingAction.reasons.length, 2);
+  assert.match(waitingAction.reasons[1], /实施或验收记录/);
+
+  const progressing = issueAction(makeIssue({ progressing: true, progressReason: '进度回执：已改完', hasImplementationRecord: true }));
+  assert.equal(progressing.id, 'progressing');
+  assert.deepEqual(progressing.reasons, ['进度回执：已改完', '正文已有实施或验收记录，状态仍为「ready-for-agent」，请核对是否未回写']);
+
+  const complete = issueAction(makeIssue({ complete: true, status: 'done', hasImplementationRecord: true }));
+  assert.equal(complete.id, 'done');
+  assert.deepEqual(complete.reasons, ['票据已完成']);
+
+  const cancelled = issueAction(makeIssue({ cancelled: true, status: 'wontfix', canonicalStatus: 'wontfix', hasImplementationRecord: true }));
+  assert.equal(cancelled.id, 'cancelled');
+  assert.equal(cancelled.reasons.length, 1);
+});
+
 test('ticket references are unique per project and spec and round-trip', () => {
   const ref = ticketRef('deck', '.scratch/agent-project-manager', '01');
   assert.equal(ref, 'deck:.scratch/agent-project-manager#01');
@@ -165,6 +208,10 @@ test('English mode localizes every action label and judgment reason while preser
   assert.equal(issueAction(makeIssue({ unresolvedDependency: true })).reasons[0], 'Dependency entry could not be parsed; check the source reference');
   assert.equal(issueAction(makeIssue({ acceptance: true })).label, 'Awaiting acceptance');
   assert.equal(issueAction(makeIssue({ decision: true })).label, 'Awaiting decision');
+  const recorded = issueAction(makeIssue({ status: 'open', hasImplementationRecord: true }));
+  assert.equal(recorded.id, 'awaiting-review');
+  assert.equal(recorded.label, 'Status needs review');
+  assert.deepEqual(recorded.reasons, ['Implementation or acceptance record found while the status is still "open"; check whether it was not written back']);
   assert.equal(issueAction(makeIssue({ status: 'ready-for-human', canonicalStatus: 'ready-for-human' })).label, 'Needs human action');
   assert.equal(issueAction(makeIssue({ complete: true })).label, 'Done');
   assert.equal(issueAction(makeIssue({ complete: true, kind: 'exploration' })).label, 'Resolved');

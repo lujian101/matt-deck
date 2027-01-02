@@ -4,6 +4,7 @@ deck.local.json
 deck.local.json.*.tmp
 deck.local.ticket-overlay.json
 deck.local.ticket-overlay.json.*.tmp
+*.deck-state.json
 
 # Desktop runtime data & build output
 /.desktop-data/

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileInside } from '../catalog.mjs';
-import { clearReferenceCache, findReferences, headingSlug, renderMarkdown, renderPlainText } from '../markdown-renderer.mjs';
+import { clearReferenceCache, findReferences, headingSlug, renderJsonDocument, renderMarkdown, renderPlainText } from '../markdown-renderer.mjs';
 
 const tempDirs = [];
 
@@ -124,6 +124,39 @@ describe('markdown renderer highlighting and links', () => {
     assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
     assert.equal(html.includes('<img'), false);
     assert.equal(renderPlainText('<script>&'), '<pre class="plain-text"><code>&lt;script&gt;&amp;</code></pre>');
+  });
+});
+
+describe('JSON document rendering', () => {
+  const CSP_VIOLATION = /style\s*=|\son[a-z]+\s*=/i;
+
+  it('pretty-prints valid JSON and highlights it inside the shared code-block shell', () => {
+    const html = renderJsonDocument('{"name":"demo","n":2,"ok":true,"none":null}', 'zh-CN');
+    assert.ok(html.includes('<div class="code-block">'), 'reuses the fenced-code shell');
+    assert.ok(html.includes('data-copy-code="true"'), 'keeps the copy button');
+    assert.ok(html.includes('<span class="code-lang">JSON</span>'));
+    assert.ok(html.includes('<pre class="hljs"><code class="language-json">'));
+    // Pretty-printing reflows the compact source into two-space indented lines.
+    assert.ok(html.includes('<span class="hljs-attr">&quot;name&quot;</span>'), 'object keys carry the highlight class');
+    assert.match(html, /\n {2}<span class="hljs-attr">&quot;n&quot;<\/span><span class="hljs-punctuation">:<\/span> <span class="hljs-number">2<\/span>/);
+    assert.ok(html.includes('hljs-string'), 'string values carry the highlight class');
+    assert.ok(html.includes('hljs-number'), 'numbers carry the highlight class');
+    assert.equal(CSP_VIOLATION.test(html), false, 'no inline styles or handlers');
+  });
+
+  it('keeps malformed JSON as the original highlighted text', () => {
+    const broken = '{"name": "demo",,}';
+    const html = renderJsonDocument(broken, 'en');
+    assert.ok(html.includes('<span class="hljs-punctuation">,</span><span class="hljs-punctuation">,</span>'), 'the broken text is shown verbatim, not reformatted');
+    assert.ok(html.includes('hljs-string'), 'the raw text is still highlighted');
+    const empty = renderJsonDocument('', 'en');
+    assert.ok(empty.includes('<code class="language-json"></code>'), 'an empty file renders an empty code body');
+  });
+
+  it('escapes hostile JSON content before highlighting', () => {
+    const html = renderJsonDocument('{"x":"<script>alert(1)</script>"}', 'en');
+    assert.equal(html.includes('<script>alert(1)</script>'), false);
+    assert.ok(html.includes('&lt;script&gt;'), 'raw angle brackets are escaped');
   });
 });
 

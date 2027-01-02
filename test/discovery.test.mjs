@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import {
   parseDomainDoc,
+  listProjectDocuments,
   parseIssueTrackerDoc,
   parseTriageLabelsDoc,
   projectCatalog,
@@ -62,42 +63,44 @@ docs/plan/
     assert.ok(!parsed.trackerRoots.some(r => r.startsWith('.agentic-dev')));
     assert.ok(!parsed.trackerRoots.includes('docs/hardware'));
     assert.deepEqual(parsed.roadmaps, ['docs/plan/roadmap.md']);
-    assert.deepEqual(parsed.dirs.tasks, ['.agentic-dev/tasks']);
+    assert.deepEqual(parsed.dirs, { inbox: [], bugs: [], knowledge: [] });
   });
 
-  it('extracts side-channel dirs from issue-tracker.md without polluting trackerRoots and ignores invalid paths', () => {
+  it('extracts inbox/bugs/knowledge dirs without polluting trackerRoots or reading task/progress declarations', () => {
     const md = `# Issue tracker
 - 收件箱：\`triage/inbox/\`
 - 缺陷目录：\`triage/bugs/\`
 - 任务面板：\`work/tasks/TASKS.md\`
 - 进度追踪：\`work/tasks/<feature>/progress.md\`
+- 任务目录：\`work/tasks/\`
 - 知识与调研：\`docs/research/\`、\`notes/wiki/\`
 - 越界测试：\`../outside/inbox/\`、\`/abs/bugs/\`、\`C:/win/tasks/\`
 - 规格与票据：\`docs/plan/<effort>/spec.md\`
 `;
     const parsed = parseIssueTrackerDoc(md);
     assert.deepEqual(parsed.trackerRoots, ['docs/plan']);
-    assert.deepEqual(parsed.dirs.inbox, ['triage/inbox']);
-    assert.deepEqual(parsed.dirs.bugs, ['triage/bugs']);
-    assert.deepEqual(parsed.dirs.tasks, ['work/tasks']);
-    assert.deepEqual(parsed.dirs.taskBoard, ['work/tasks/TASKS.md']);
-    assert.deepEqual(parsed.dirs.knowledge, ['docs/research', 'notes/wiki']);
+    assert.deepEqual(parsed.dirs, {
+      inbox: ['triage/inbox'],
+      bugs: ['triage/bugs'],
+      knowledge: ['docs/research', 'notes/wiki'],
+    });
   });
 
-  it('extracts side-channel dirs from English key-value lines and multi-category prose lines', () => {
+  it('extracts side-channel dirs from English key-value lines and ignores Task board lines', () => {
     const md = `# Tracker
 Inbox: custom/inbox
 Bugs: custom/bugs
 Task board: planning/tasks/taskboard.md
+Tasks dir: planning/tasks
 Research: docs/studies, research/notes
 - 查待分流对象：输入面为 \`.agentic-dev/inbox/\` 与 \`.agentic-dev/bugs/\`，忽略 \`.agentic-dev/SCHEMA.md\`。
 `;
     const parsed = parseIssueTrackerDoc(md);
-    assert.deepEqual(parsed.dirs.inbox, ['custom/inbox', '.agentic-dev/inbox']);
-    assert.deepEqual(parsed.dirs.bugs, ['custom/bugs', '.agentic-dev/bugs']);
-    assert.deepEqual(parsed.dirs.tasks, ['planning/tasks']);
-    assert.deepEqual(parsed.dirs.taskBoard, ['planning/tasks/taskboard.md']);
-    assert.deepEqual(parsed.dirs.knowledge, ['docs/studies', 'research/notes']);
+    assert.deepEqual(parsed.dirs, {
+      inbox: ['custom/inbox', '.agentic-dev/inbox'],
+      bugs: ['custom/bugs', '.agentic-dev/bugs'],
+      knowledge: ['docs/studies', 'research/notes'],
+    });
     assert.equal(parsed.trackerRoots.length, 0);
   });
 
@@ -111,10 +114,11 @@ Research: docs/studies, research/notes
 - 根目录：[根](../../)
 `;
     const parsed = parseIssueTrackerDoc(md);
-    assert.deepEqual(parsed.dirs.inbox, ['work/inbox']);
-    assert.deepEqual(parsed.dirs.bugs, ['work/bugs']);
-    assert.deepEqual(parsed.dirs.tasks, ['work/tasks']);
-    assert.deepEqual(parsed.dirs.knowledge, ['docs/research']);
+    assert.deepEqual(parsed.dirs, {
+      inbox: ['work/inbox'],
+      bugs: ['work/bugs'],
+      knowledge: ['docs/research'],
+    });
   });
 
   it('keeps plan/spec roots in trackerRoots when prose also mentions a single side-channel keyword', () => {
@@ -278,28 +282,15 @@ describe('Layer 1 + Layer 2 multi-root discovery & security boundaries', () => {
   });
 });
 
-describe('Side-channel directory resolution chain (project.dirs > issue-tracker.md > auto-detect)', () => {
-  it('auto-discovers external project layout without .agentic-dev (inbox, bugs, tasks/TASKS.md, docs/research)', async () => {
+describe('Side-channel directory resolution chain (issue-tracker.md > auto-detect, no project.dirs)', () => {
+  it('auto-discovers inbox, bugs and knowledge without parsing task boards or progress files', async () => {
     const root = await makeTempDir();
     await writeTree(root, {
       'inbox/01-idea.md': '# 导出报表需求\n',
       'bugs/01-crash.md': '# 启动崩溃\n\n**Status:** open\n',
-      'tasks/TASKS.md': [
-        '# 任务面板',
-        '',
-        '| 任务 | 模块 | 状态 | 最后更新 |',
-        '|------|------|------|---------|',
-        '| [完成认证迁移](auth/progress.md) | auth | 🟡 开发中 | 2026-12-20 |',
-      ].join('\n'),
-      'tasks/auth/progress.md': [
-        '---',
-        'title: 认证迁移进度',
-        'status: in-progress',
-        'updated: 2026-12-20',
-        '---',
-        '',
-        '- **下一步**：补齐回调测试',
-      ].join('\n'),
+      'tasks/TASKS.md': '| 任务 | 状态 |\n|---|---|\n| 完成认证迁移 | 🟡 开发中 |\n',
+      'tasks/auth/progress.md': '---\ntitle: 认证迁移进度\n---\n\n# 进度\n',
+      '.agentic-dev/tasks/_taskboard.md': '| 任务 | 状态 |\n|---|---|\n| 模板任务 | 🔴 待开始 |\n',
       'docs/research/2026-12-20-oauth.md': '# OAuth 方案调研\n',
       'research/2026-12-21-cache.md': '# 缓存策略调研\n',
     });
@@ -309,37 +300,32 @@ describe('Side-channel directory resolution chain (project.dirs > issue-tracker.
     assert.deepEqual(catalog.resolvedDirs, {
       inbox: 'inbox',
       bugs: 'bugs',
-      tasks: 'tasks',
-      taskBoard: 'tasks/TASKS.md',
       knowledge: ['docs/research', 'research'],
     });
     assert.deepEqual(catalog.inbox.map(item => item.path), ['inbox/01-idea.md']);
     assert.deepEqual(catalog.bugs.map(item => [item.path, item.status]), [['bugs/01-crash.md', 'open']]);
-    assert.equal(catalog.taskBoard.path, 'tasks/TASKS.md');
-    assert.equal(catalog.taskBoard.recognized, true);
-    assert.equal(catalog.taskBoard.rows[0].progressPath, 'tasks/auth/progress.md');
-    assert.equal(catalog.taskBoard.rows[0].progress.title, '认证迁移进度');
-    assert.deepEqual(catalog.progressFiles.map(item => item.path), ['tasks/auth/progress.md']);
-    assert.ok(catalog.other.some(item => item.path === 'tasks/TASKS.md'));
+    assert.equal('taskBoard' in catalog, false, 'task boards are not parsed');
+    assert.equal('progressFiles' in catalog, false, 'progress files are not tracked');
+    assert.ok(!catalog.other.some(item => item.path.endsWith('_taskboard.md') || item.path.endsWith('progress.md')));
     assert.deepEqual(catalog.knowledge, { tickets: [], knowledgeCount: 2, logCount: 0 });
+    // Ordinary Markdown browsing still sees the files on disk in the project doc tree.
+    const docs = await listProjectDocuments({ id: 'ext', root });
+    assert.ok(docs.files.some(file => file.path === 'tasks/TASKS.md'));
+    assert.ok(docs.files.some(file => file.path === 'tasks/auth/progress.md'));
   });
 
-  it('respects priority: project.dirs > issue-tracker.md > auto-detect, and does not silently fall back on missing explicit dirs', async () => {
+  it('prefers issue-tracker.md declarations over defaults and ignores per-project dirs mappings', async () => {
     const root = await makeTempDir();
     await writeTree(root, {
       '.agentic-dev/inbox/default.md': '# 默认收件箱\n',
       '.agentic-dev/bugs/default.md': '# 默认缺陷\n\n**Status:** open\n',
-      '.agentic-dev/tasks/_taskboard.md': '| 任务 | 状态 |\n|---|---|\n| 默认任务 | 🔴 待开始 |\n',
       '.agentic-dev/knowledge/default.md': '# 默认知识\n',
-      '.agentic-dev/logs/default-log.md': '# 默认日志\n',
       'tracker-inbox/t.md': '# 声明收件箱\n',
       'tracker-bugs/t.md': '# 声明缺陷\n\n**Status:** triage\n',
-      'tracker-tasks/BOARD.md': '| 任务 | 状态 |\n|---|---|\n| 声明任务 | 🟡 开发中 |\n',
       'tracker-research/r.md': '# 声明调研\n',
-      'custom-inbox/c.md': '# 显式收件箱\n',
-      'custom-bugs/c.md': '# 显式缺陷\n\n**Status:** fixing\n',
-      'custom-tasks/taskboard.md': '| 任务 | 状态 |\n|---|---|\n| 显式任务 | 🟢 已完成 |\n',
-      'custom-notes/n.md': '# 显式笔记\n',
+      'custom-inbox/c.md': '# 已退役映射收件箱\n',
+      'custom-bugs/c.md': '# 已退役映射缺陷\n\n**Status:** fixing\n',
+      'custom-notes/n.md': '# 已退役映射笔记\n',
       'docs/agents/issue-tracker.md': [
         '# Tracker',
         '- 收件箱：`tracker-inbox/`',
@@ -349,69 +335,28 @@ describe('Side-channel directory resolution chain (project.dirs > issue-tracker.
       ].join('\n'),
     });
 
-    // 1. issue-tracker.md beats default .agentic-dev/*
     const fromTracker = await projectCatalog({ id: 'p1', name: 'P1', root });
     assert.deepEqual(fromTracker.resolvedDirs, {
       inbox: 'tracker-inbox',
       bugs: 'tracker-bugs',
-      tasks: 'tracker-tasks',
-      taskBoard: 'tracker-tasks/BOARD.md',
       knowledge: ['tracker-research'],
     });
     assert.deepEqual(fromTracker.inbox.map(i => i.path), ['tracker-inbox/t.md']);
-    assert.equal(fromTracker.taskBoard.rows[0].title, '声明任务');
     assert.deepEqual(fromTracker.knowledge, { tickets: [], knowledgeCount: 1, logCount: 0 });
 
-    // 2. project.dirs beats issue-tracker.md
-    const fromConfig = await projectCatalog({
+    const withLegacyDirs = await projectCatalog({
       id: 'p2',
       name: 'P2',
       root,
-      dirs: {
-        inbox: 'custom-inbox',
-        bugs: 'custom-bugs',
-        tasks: 'custom-tasks',
-        knowledge: ['custom-notes', '.agentic-dev/logs'],
-      },
+      dirs: { inbox: 'custom-inbox', bugs: 'custom-bugs', tasks: 'custom-notes', knowledge: ['custom-notes'] },
     });
-    assert.deepEqual(fromConfig.resolvedDirs, {
-      inbox: 'custom-inbox',
-      bugs: 'custom-bugs',
-      tasks: 'custom-tasks',
-      taskBoard: 'custom-tasks/taskboard.md',
-      knowledge: ['custom-notes', '.agentic-dev/logs'],
-    });
-    assert.deepEqual(fromConfig.inbox.map(i => i.path), ['custom-inbox/c.md']);
-    assert.equal(fromConfig.taskBoard.rows[0].title, '显式任务');
-    assert.deepEqual(fromConfig.knowledge, { tickets: [], knowledgeCount: 1, logCount: 1 });
-
-    // 3. Explicit nonexistent dirs do NOT silently fall back
-    const missingExplicit = await projectCatalog({
-      id: 'p3',
-      name: 'P3',
-      root,
-      dirs: {
-        inbox: 'no-such-inbox',
-        bugs: 'no-such-bugs',
-        tasks: 'no-such-tasks',
-        knowledge: ['no-such-knowledge'],
-      },
-    });
-    assert.deepEqual(missingExplicit.resolvedDirs, {
-      inbox: null,
-      bugs: null,
-      tasks: null,
-      taskBoard: null,
-      knowledge: [],
-    });
-    assert.deepEqual(missingExplicit.inbox, []);
-    assert.deepEqual(missingExplicit.bugs, []);
-    assert.equal(missingExplicit.taskBoard, undefined);
-    assert.equal(missingExplicit.progressFiles, undefined);
-    assert.equal(missingExplicit.knowledge, undefined);
+    assert.deepEqual(withLegacyDirs.resolvedDirs, fromTracker.resolvedDirs);
+    assert.equal('dirs' in withLegacyDirs, false);
+    assert.equal('taskBoard' in withLegacyDirs, false);
+    assert.equal('progressFiles' in withLegacyDirs, false);
   });
 
-  it('scans relative-linked side-channel dirs and root-level TASKS.md without scanning root subdirs', async () => {
+  it('scans relative-linked inbox declarations without turning task boards into tracked docs', async () => {
     const root = await makeTempDir();
     await writeTree(root, {
       'docs/agents/issue-tracker.md': [
@@ -420,41 +365,22 @@ describe('Side-channel directory resolution chain (project.dirs > issue-tracker.
         '- 任务面板：`TASKS.md`',
       ].join('\n'),
       'work/inbox/01-rel.md': '# 相对链接收件箱条目\n',
-      'TASKS.md': [
-        '# 任务面板',
-        '',
-        '| 任务 | 模块 | 状态 | 最后更新 |',
-        '|---|---|---|---|',
-        '| [根目录任务](docs/feat/progress.md) | core | 🟡 进行中 | 2026-12-21 |',
-        '| [越界链接](../outside/progress.md) | core | ⚪ 待开始 | 2026-12-21 |',
-      ].join('\n'),
-      'docs/feat/progress.md': '---\ntitle: 根目录任务进度\nstatus: in-progress\nupdated: 2026-12-21\n---\n\n# 根目录任务进度\n',
-      'unrelated/progress.md': '# 不应扫出的根目录一级子目录进度\n',
+      'TASKS.md': '# 任务面板\n',
     });
 
     const catalog = await projectCatalog({ id: 'p-root-board', name: 'RootBoard', root });
-    assert.equal(catalog.resolvedDirs.inbox, 'work/inbox');
-    assert.equal(catalog.resolvedDirs.tasks, null);
-    assert.equal(catalog.resolvedDirs.taskBoard, 'TASKS.md');
+    assert.deepEqual(catalog.resolvedDirs, { inbox: 'work/inbox', bugs: null, knowledge: [] });
     assert.deepEqual(catalog.inbox.map(item => item.path), ['work/inbox/01-rel.md']);
-    assert.equal(catalog.taskBoard.path, 'TASKS.md');
-    assert.equal(catalog.taskBoard.rows[0].progressPath, 'docs/feat/progress.md');
-    assert.equal(catalog.taskBoard.rows[0].progress.title, '根目录任务进度');
-    assert.equal(catalog.taskBoard.rows[1].progressPath, '');
-    assert.equal(catalog.progressFiles, undefined);
+    assert.equal('taskBoard' in catalog, false);
+    assert.equal('progressFiles' in catalog, false);
+    assert.ok(!catalog.other.some(item => item.path === 'TASKS.md'));
   });
 
   it('returns empty resolvedDirs when project root is inaccessible', async () => {
     const base = await makeTempDir();
     const catalog = await projectCatalog({ id: 'missing', name: 'Missing', root: path.join(base, 'nope') });
     assert.ok(catalog.error);
-    assert.deepEqual(catalog.resolvedDirs, {
-      inbox: null,
-      bugs: null,
-      tasks: null,
-      taskBoard: null,
-      knowledge: [],
-    });
+    assert.deepEqual(catalog.resolvedDirs, { inbox: null, bugs: null, knowledge: [] });
   });
 });
 

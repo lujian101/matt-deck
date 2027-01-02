@@ -3,18 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { renderMarkdown, renderPlainText } from './markdown-renderer.mjs';
+import { renderJsonDocument, renderMarkdown, renderPlainText } from './markdown-renderer.mjs';
 import { dirInside, discoverTempHandoffs, expandWildcardPaths, fileInside, handoffTitle, heading, isAbsoluteInputPath, isTempHandoffFile, isWildcardPath, listProjectDocuments, listProjectKnowledge, MAX_WILDCARD_MATCHES, normalizeWildcardPattern, projectCatalog, readMarkdown, readTextDocument, resolveAuthorizedRoots, slash, tempHandoffPathFromId, within } from './catalog.mjs';
 import { isStandardGlobalSkillRoot, parseSkillFrontmatter, readSkillLock, resolveSkillRoot, skillCatalog, standardGlobalSkillRoot } from './skills.mjs';
 import { attachSkillStates, createUpstreamClient, fetchUpstreamSkillMarkdown, formatGitHubHttpError, upstreamSummary } from './skills-upstream.mjs';
 import { checkLatestRelease } from './app-update.mjs';
 import { demoProjectDir, demoProjectName, materializeDemoProject } from './demo-project.mjs';
-import {
-  attachTicketOverlay, clearTicketInProgress, defaultWorkStates, findTicket, normalizeTicketPath, pruneTicketOverlay,
-  resolveWorkState, sanitizeTicketNote, sanitizeWorkStateId, sanitizeWorkStates, setTicketInProgress,
-  TICKET_IN_PROGRESS, ticketRecord, ticketWorkState, updateTicketOverlay,
-} from './ticket-overlay.mjs';
-import { attachUnifiedTicketOverlays, readLocalCustomOverlays } from './ticket-overlay-protocol.mjs';
+import { attachUnifiedTicketOverlays, readProjectOverlayStates, readUserCustomOverlays } from './ticket-overlay-protocol.mjs';
 import { getLocale, normalizeLocale, resolveLocale, t } from './public/i18n.mjs';
 
 /**
@@ -145,6 +140,10 @@ export function changeConfig(update, options = {}) {
   const operation = previous.then(async () => {
     const config = await readConfig(options);
     await update(config);
+    // Legacy per-project directory mappings are retired: every config write drops them.
+    for (const project of Array.isArray(config.projects) ? config.projects : []) {
+      if (project && typeof project === 'object') delete project.dirs;
+    }
     const temp = targetPath + '.' + randomUUID() + '.tmp';
     try {
       await fs.writeFile(temp, JSON.stringify(config, null, 2) + '\n', 'utf8');
@@ -175,12 +174,6 @@ function normalizeLines(inputLines, { stripTrailingSlash = false } = {}) {
   }
   return result;
 }
-
-const SINGLE_PROJECT_DIR_KEYS = [
-  ['inbox', 'backend.errors.inboxDir'],
-  ['bugs', 'backend.errors.bugsDir'],
-  ['tasks', 'backend.errors.tasksDir'],
-];
 
 // Directory links of a registration compare the way the file system compares
 // paths, so `Docs` and `docs` are one link on Windows.
@@ -256,12 +249,13 @@ function storedAllowedLinks(raw) {
 }
 
 /**
- * Validate one single-segment wildcard entry of a registration and return its
- * normalized pattern. The pattern must be well formed and match at least one
- * existing entry inside the project boundary, with the match count under the
- * shared cap.
+ * Validate one wildcard entry of a registration and return its normalized
+ * pattern. The pattern must be well formed and stay under the shared match cap.
+ * Tracker roots must also match at least one existing directory; extra-document
+ * patterns may be registered ahead of time (`allowEmpty: true`) and simply
+ * match nothing until matching files appear.
  */
-async function validateWildcardEntry(root, raw, { kind, boundary, locale }) {
+async function validateWildcardEntry(root, raw, { kind, boundary, locale, allowEmpty = false }) {
   let pattern;
   try {
     pattern = normalizeWildcardPattern(raw, { kind });
@@ -270,86 +264,65 @@ async function validateWildcardEntry(root, raw, { kind, boundary, locale }) {
   }
   const { matches, truncated } = await expandWildcardPaths(root, [pattern], { kind, boundary });
   if (truncated) throw new Error(t('backend.errors.pathPatternTooMany', { path: raw, max: MAX_WILDCARD_MATCHES }, locale));
-  if (!matches.length) throw new Error(t('backend.errors.pathPatternNoMatch', { path: raw }, locale));
+  if (!allowEmpty && !matches.length) throw new Error(t('backend.errors.pathPatternNoMatch', { path: raw }, locale));
   return pattern;
 }
 
-async function validateProjectDir(root, raw, label, locale, boundary = null) {
-  const trimmed = String(raw ?? '').trim();
-  if (!trimmed) return null;
-  if (isAbsoluteInputPath(trimmed)) throw new Error(t('backend.errors.dirRelativeRequired', { label }, locale));
-  try {
-    const checked = await dirInside(root, trimmed, { boundary });
-    return checked.relative;
-  } catch (error) {
-    if (error.code === 'ENOENT') throw new Error(t('backend.errors.dirMissing', { label, path: trimmed }, locale));
-    if (error.code === 'E_DIR_OUTSIDE') throw new Error(t('backend.errors.dirOutside', { label }, locale));
-    if (error.code === 'E_DIR_NOT_DIR') throw new Error(t('backend.errors.dirNotDirectory', { label }, locale));
-    throw error;
-  }
-}
+export const MAX_DEFAULT_SCAN_DIRS = 100;
 
-async function parseProjectDirsInput(root, rawDirs, locale, boundary = null) {
-  if (rawDirs === null) return {};
-  if (typeof rawDirs !== 'object' || Array.isArray(rawDirs)) {
-    throw new Error(t('backend.errors.dirsInvalid', undefined, locale));
+/**
+ * Validate the global default scan directory list (a newline-separated string
+ * or an array of relative directory patterns). These defaults are prefilled
+ * into the tracker roots of newly registered projects, so entries are checked
+ * for relative form, project-boundary safety and wildcard syntax, not probed
+ * on disk against one particular project.
+ */
+export function parseDefaultScanDirs(raw, locale) {
+  if (raw !== undefined && raw !== null && typeof raw !== 'string' && !Array.isArray(raw)) {
+    throw new Error(t('backend.errors.scanDirsInvalid', undefined, locale));
   }
-  const result = {};
-  for (const [key, labelKey] of SINGLE_PROJECT_DIR_KEYS) {
-    const value = rawDirs[key];
-    if (value === undefined || value === null) continue;
-    const label = t(labelKey, undefined, locale);
-    if (typeof value !== 'string') throw new Error(t('backend.errors.dirStringRequired', { label }, locale));
-    const validated = await validateProjectDir(root, value, label, locale, boundary);
-    if (validated) result[key] = validated;
+  if (Array.isArray(raw) && raw.some(item => typeof item !== 'string')) {
+    throw new Error(t('backend.errors.scanDirsInvalid', undefined, locale));
   }
-  if (rawDirs.knowledge !== undefined && rawDirs.knowledge !== null) {
-    const knowledgeLabel = t('backend.errors.knowledgeDir', undefined, locale);
-    let entries;
-    if (typeof rawDirs.knowledge === 'string') {
-      entries = rawDirs.knowledge.split(/\r?\n/);
-    } else if (Array.isArray(rawDirs.knowledge)) {
-      for (const item of rawDirs.knowledge) {
-        if (item !== undefined && item !== null && typeof item !== 'string') {
-          throw new Error(t('backend.errors.knowledgeStringRequired', undefined, locale));
-        }
+  const entries = normalizeLines(raw ?? '', { stripTrailingSlash: true });
+  if (entries.length > MAX_DEFAULT_SCAN_DIRS) {
+    throw new Error(t('backend.errors.scanDirsTooMany', { max: MAX_DEFAULT_SCAN_DIRS }, locale));
+  }
+  const result = [];
+  for (const rawEntry of entries) {
+    if (rawEntry.length > 500) throw new Error(t('backend.errors.scanDirsInvalid', undefined, locale));
+    if (isAbsoluteInputPath(rawEntry)) throw new Error(t('backend.errors.scanDirsRelative', { path: rawEntry }, locale));
+    const normalized = path.posix.normalize(rawEntry).replace(/^\.\//, '') || '.';
+    if (normalized === '..' || normalized.startsWith('../')) {
+      throw new Error(t('backend.errors.scanDirsOutside', { path: rawEntry }, locale));
+    }
+    if (isWildcardPath(normalized)) {
+      try {
+        result.push(normalizeWildcardPattern(normalized, { kind: 'dir' }));
+      } catch {
+        throw new Error(t('backend.errors.invalidPathPattern', { path: rawEntry }, locale));
       }
-      entries = rawDirs.knowledge;
     } else {
-      throw new Error(t('backend.errors.knowledgeInvalid', undefined, locale));
+      result.push(normalized);
     }
-    const validated = [];
-    const seen = new Set();
-    for (const item of entries) {
-      const checked = await validateProjectDir(root, item, knowledgeLabel, locale, boundary);
-      if (checked && !seen.has(checked)) {
-        seen.add(checked);
-        validated.push(checked);
-      }
-    }
-    if (validated.length) result.knowledge = validated;
   }
-  return result;
+  return [...new Set(result)];
 }
 
-function mergeProjectDirs(existingDirs, incomingDirs) {
-  const prev = existingDirs && typeof existingDirs === 'object' && !Array.isArray(existingDirs) ? existingDirs : {};
-  const next = {};
-  for (const [key] of SINGLE_PROJECT_DIR_KEYS) {
-    const value = incomingDirs[key] ?? (typeof prev[key] === 'string' && prev[key].trim() ? prev[key].trim() : '');
-    if (value) next[key] = value;
+/** Lenient reader for the stored `defaultScanDirs` value: unusable entries are skipped. */
+function storedDefaultScanDirs(raw) {
+  if (raw === undefined || raw === null) return [];
+  const items = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/\r?\n/) : [];
+  const result = [];
+  for (const item of items) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    try {
+      for (const entry of parseDefaultScanDirs([item], undefined)) {
+        if (!result.includes(entry)) result.push(entry);
+      }
+    } catch {}
   }
-  const prevKnowledge = Array.isArray(prev.knowledge)
-    ? prev.knowledge.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim())
-    : [];
-  const mergedKnowledge = [
-    ...new Set([
-      ...prevKnowledge,
-      ...(Array.isArray(incomingDirs.knowledge) ? incomingDirs.knowledge : []),
-    ]),
-  ];
-  if (mergedKnowledge.length) next.knowledge = mergedKnowledge;
-  return next;
+  return result.slice(0, MAX_DEFAULT_SCAN_DIRS);
 }
 
 /**
@@ -403,7 +376,7 @@ export async function upsertProject(config, input, { locale } = {}) {
   const documents = [];
   for (const file of rawDocuments) {
     if (isWildcardPath(file)) {
-      documents.push(await validateWildcardEntry(root, file, { kind: 'file', boundary, locale }));
+      documents.push(await validateWildcardEntry(root, file, { kind: 'file', boundary, locale, allowEmpty: true }));
     } else {
       await fileInside(root, file, { boundary });
       documents.push(file);
@@ -423,17 +396,24 @@ export async function upsertProject(config, input, { locale } = {}) {
         checked.push(await validateWildcardEntry(root, entry, { kind: 'dir', boundary, locale }));
         continue;
       }
-      const checkedDir = await dirInside(root, entry, { boundary });
+      let checkedDir;
+      try {
+        checkedDir = await dirInside(root, entry, { boundary });
+      } catch (error) {
+        if (error.code === 'E_DIR_OUTSIDE') throw new Error(t('backend.errors.trackerDirOutside', undefined, locale));
+        if (error.code === 'E_DIR_NOT_DIR') throw new Error(t('backend.errors.trackerDirNotDirectory', undefined, locale));
+        if (error.code === 'ENOENT') throw new Error(t('backend.errors.trackerDirMissing', { path: entry }, locale));
+        throw error;
+      }
       checked.push(checkedDir.relative);
     }
     trackerRoots = [...new Set(checked)];
   }
 
-  const hasDirs = input.dirs !== undefined;
-  const parsedDirs = hasDirs ? await parseProjectDirsInput(root, input.dirs, locale, boundary) : null;
   if (unknownProject) throw new Error(t('backend.errors.projectNotFound', undefined, locale));
 
   if (existing) {
+    delete existing.dirs;
     if (typeof input.name === 'string' && input.name.trim()) existing.name = input.name.trim();
     existing.documents = isEdit
       ? (input.documents === undefined ? (existing.documents ?? []) : documents)
@@ -444,11 +424,6 @@ export async function upsertProject(config, input, { locale } = {}) {
         : normalizeLines([...(existing.trackerRoots ?? []), ...trackerRoots], { stripTrailingSlash: true });
       if (nextRoots.length) existing.trackerRoots = nextRoots;
       else delete existing.trackerRoots;
-    }
-    if (hasDirs) {
-      const nextDirs = isEdit ? parsedDirs : mergeProjectDirs(existing.dirs, parsedDirs);
-      if (Object.keys(nextDirs).length) existing.dirs = nextDirs;
-      else delete existing.dirs;
     }
     if (hasAllowedLinks) {
       if (allowedLinks.length) existing.allowedLinks = allowedLinks;
@@ -463,7 +438,6 @@ export async function upsertProject(config, input, { locale } = {}) {
     name: (typeof input.name === 'string' && input.name.trim()) || path.basename(root),
     documents,
     ...(trackerRoots.length ? { trackerRoots } : {}),
-    ...(parsedDirs && Object.keys(parsedDirs).length ? { dirs: parsedDirs } : {}),
     ...(allowedLinks.length ? { allowedLinks } : {}),
   };
   config.projects.push(created);
@@ -493,57 +467,6 @@ export function reorderProjects(projects, ids) {
     if (!item || typeof item.id !== 'string' || !used.has(item.id)) ordered.push(item);
   }
   return ordered;
-}
-
-/**
- * Mark one ticket in progress in the workbench-local overlay. The ticket is
- * looked up in a fresh scan of its registered project: an unregistered
- * project, an unreadable project, a missing ticket and a settled ticket
- * (completed or cancelled) are each refused, so nothing is recorded that the
- * next snapshot would clear again. Nothing is written into the project.
- * Returns the recorded state.
- */
-async function markTicketInProgress(overlayPath, config, input, locale) {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error(t('backend.errors.invalidPayload', undefined, locale));
-  const projectId = typeof input.projectId === 'string' ? input.projectId.trim() : '';
-  const ticketPath = typeof input.path === 'string' ? normalizeTicketPath(input.path) : null;
-  if (!projectId || !ticketPath) throw new Error(t('backend.errors.ticketTargetRequired', undefined, locale));
-  if (input.note !== undefined && typeof input.note !== 'string') throw new Error(t('backend.errors.ticketNoteInvalid', undefined, locale));
-  if (input.state !== undefined && typeof input.state !== 'string') throw new Error(t('backend.errors.invalidPayload', undefined, locale));
-  const project = config.projects.find(item => item.id === projectId);
-  if (!project) throw new Error(t('backend.errors.projectNotFound', undefined, locale));
-  const catalog = await projectCatalog(project);
-  if (catalog.error) throw new Error(catalog.error);
-  const issue = findTicket(catalog, ticketPath);
-  if (!issue) throw new Error(t('backend.errors.ticketNotFound', undefined, locale));
-  if (issue.complete || issue.cancelled) throw new Error(t('backend.errors.ticketSettled', undefined, locale));
-  const note = input.note === undefined ? undefined : sanitizeTicketNote(input.note);
-  const hasCustomCatalog = Array.isArray(config.workStates) && config.workStates.length > 0;
-  const workStates = hasCustomCatalog ? sanitizeWorkStates(config.workStates, locale) : null;
-  const requestedState = input.state !== undefined ? sanitizeWorkStateId(input.state) : '';
-  if (input.state !== undefined && !requestedState) throw new Error(t('backend.errors.invalidPayload', undefined, locale));
-  let state;
-  let label;
-  let tone;
-  if (requestedState) {
-    state = requestedState;
-    const resolved = resolveWorkState(requestedState, workStates, null, locale);
-    if (requestedState !== TICKET_IN_PROGRESS || hasCustomCatalog) {
-      label = resolved.label;
-      tone = resolved.tone;
-    }
-  } else if (hasCustomCatalog) {
-    const first = workStates[0];
-    if (first && first.id !== TICKET_IN_PROGRESS) {
-      state = first.id;
-      label = first.label;
-      tone = first.tone;
-    }
-  }
-  const store = await updateTicketOverlay(overlayPath, current =>
-    setTicketInProgress(current, { projectId, path: ticketPath, state, label, tone, note }));
-  const record = ticketRecord(store, { projectId, path: ticketPath });
-  return record ? ticketWorkState(record) : null;
 }
 
 function handoffKey(file) {
@@ -666,7 +589,7 @@ function parseJsonBody(contentType, rawBody, locale) {
  * Create a transport-agnostic request handler shared by the HTTP server and the desktop protocol.
  * The handler receives { method, pathname, searchParams, contentType, rawBody, acceptLanguage } and returns
  * { status, headers, body } without touching Node's request/response objects.
- * `ticketOverlayPath` names the workbench-local in-progress overlay file; by default it sits next to the config.
+ * `userOverlaysDir` names the user-level declarative overlay directory; by default `~/.matt-deck/overlays`.
  */
 export function createRouter({
   configPath,
@@ -679,8 +602,8 @@ export function createRouter({
   assetRoot = defaultAssetRoot,
   handoffDir = os.tmpdir(),
   demoRoot,
-  ticketOverlayPath,
-  localOverlaysDir,
+  userOverlaysDir,
+  pruneOverlayStates = null,
   upstreamClient,
   checkAppUpdate,
   fetchImpl = (...args) => fetch(...args),
@@ -689,8 +612,7 @@ export function createRouter({
 } = {}) {
   if (!configPath) throw new Error('createRouter requires configPath');
   const configOptions = { configPath, appRoot, defaultProjectsEnv };
-  const overlayPath = ticketOverlayPath ?? path.join(path.dirname(configPath), 'ticket-overlay.json');
-  const resolvedLocalOverlaysDir = localOverlaysDir ?? path.join(path.dirname(configPath), 'overlays');
+  const resolvedUserOverlaysDir = userOverlaysDir ?? path.join(homeDir, '.matt-deck', 'overlays');
   const resolvedDemoRoot = demoProjectDir({ configPath, demoRoot });
   const fallbackLocale = () => typeof getDefaultLocale === 'function' ? getDefaultLocale() : getDefaultLocale;
   const getUpstreamSnapshot = upstreamClient ?? createUpstreamClient();
@@ -737,31 +659,24 @@ export function createRouter({
     try {
       if (method === 'GET' && pathname === '/api/deck') {
         const config = await readConfig(configOptions);
-        const [projects, handoffs] = await Promise.all([Promise.all(config.projects.map(projectCatalog)), getHandoffs(config, handoffDir)]);
+        const [projects, handoffs, userOverlays] = await Promise.all([
+          Promise.all(config.projects.map(projectCatalog)),
+          getHandoffs(config, handoffDir),
+          readUserCustomOverlays(resolvedUserOverlaysDir).catch(() => null),
+        ]);
         onCatalog?.(projects);
-        // Every snapshot reconciles the workbench-local overlay with what it
-        // found: records of finished, deleted or unregistered tickets are
-        // cleared here. An unreadable overlay never blocks browsing.
-        try {
-          attachTicketOverlay(projects, await updateTicketOverlay(overlayPath, store =>
-            pruneTicketOverlay(store, { registrations: config.projects, projects })));
-        } catch {}
-        const hasCustomWorkStates = Array.isArray(config.workStates) && config.workStates.length > 0;
-        const workStates = hasCustomWorkStates
-          ? sanitizeWorkStates(config.workStates, reqLocale)
-          : defaultWorkStates(reqLocale);
-        const localOverlaysByProject = new Map();
-        await Promise.all(projects.map(async project => {
-          if (!project || project.error) return;
-          try {
-            const loaded = await readLocalCustomOverlays(resolvedLocalOverlaysDir, project.id, project.features);
-            if (loaded) localOverlaysByProject.set(project.id, loaded);
-          } catch {}
-        }));
+        if (typeof pruneOverlayStates === 'function') {
+          const pruned = await pruneOverlayStates({ registrations: config.projects, projects, userOverlays }).catch(() => null);
+          if (pruned?.changed) {
+            await Promise.all(projects.map(async project => {
+              if (!project || project.error || !project.root) return;
+              project.overlayStates = await readProjectOverlayStates(project.root).catch(() => null);
+            }));
+          }
+        }
         attachUnifiedTicketOverlays(projects, {
           locale: reqLocale,
-          workStates: hasCustomWorkStates ? workStates : null,
-          localOverlaysByProject,
+          userOverlays,
         });
         for (const project of projects) for (const feature of project.features) {
           const contextFor = file => ({ project: project.id, file, root: project.root, allowedLinks: project.allowedLinks ?? null });
@@ -769,7 +684,7 @@ export function createRouter({
           for (const decision of feature.decisions) decision.html = (await renderMarkdown(decision.body, contextFor(decision.path), reqLocale)).html;
           for (const section of feature.spec?.sections ?? []) section.html = (await renderMarkdown(section.body, contextFor(feature.spec.path), reqLocale)).html;
         }
-        return json(200, { projects, handoffs, version: appVersion, workStates });
+        return json(200, { projects, handoffs, version: appVersion, defaultScanDirs: storedDefaultScanDirs(config.defaultScanDirs) });
       }
       if (method === 'GET' && pathname === '/api/project-docs') {
         const config = await readConfig(configOptions);
@@ -805,6 +720,16 @@ export function createRouter({
         }
         if (!file) return json(404, { error: t('backend.errors.docNotFound', undefined, reqLocale) });
         const content = await readTextDocument(file);
+        const ext = path.extname(file).toLowerCase();
+        if (ext === '.json') {
+          return json(200, {
+            title: path.basename(file),
+            file,
+            html: renderJsonDocument(content, reqLocale),
+            isPlainText: true,
+            toc: [],
+          });
+        }
         const isMarkdown = /\.md$/i.test(file);
         if (!isMarkdown) {
           return json(200, {
@@ -889,6 +814,18 @@ export function createRouter({
           skillRoot: resolvedSkillRoot.root,
           skillRootSource: resolvedSkillRoot.source,
         });
+      }
+      if (method === 'PUT' && pathname === '/api/settings/scan-dirs') {
+        const input = parseJsonBody(contentType, rawBody, reqLocale);
+        if (!input || typeof input !== 'object' || Array.isArray(input) || input.defaultScanDirs === undefined) {
+          throw new Error(t('backend.errors.scanDirsInvalid', undefined, reqLocale));
+        }
+        const dirs = parseDefaultScanDirs(input.defaultScanDirs, reqLocale);
+        await changeConfig(config => {
+          if (dirs.length) config.defaultScanDirs = dirs;
+          else delete config.defaultScanDirs;
+        }, configOptions);
+        return json(200, { ok: true, defaultScanDirs: dirs });
       }
       if (method === 'GET' && pathname === '/api/app-update') {
         const checker = checkAppUpdate ?? (opts => checkLatestRelease({ ...opts, fetchImpl }));
@@ -1073,41 +1010,6 @@ export function createRouter({
         const list = input.kind === 'project' ? 'projects' : input.kind === 'handoff' ? 'handoffs' : null;
         if (!list) throw new Error(t('backend.errors.unknownRegistration', undefined, reqLocale));
         await changeConfig(config => { config[list] = config[list].filter(item => item.id !== input.id); }, configOptions);
-        return json(200, { ok: true });
-      }
-      // Workbench-local ticket state: both routes touch only the overlay file,
-      // never a registered project.
-      if (method === 'PUT' && pathname === '/api/ticket-in-progress') {
-        const input = parseJsonBody(contentType, rawBody, reqLocale);
-        reqLocale = requestLocale(input?.locale, acceptLanguage);
-        const config = await readConfig(configOptions);
-        const record = await markTicketInProgress(overlayPath, config, input, reqLocale);
-        return json(200, { ok: true, inProgress: record });
-      }
-      if (method === 'PUT' && pathname === '/api/work-states') {
-        const input = parseJsonBody(contentType, rawBody, reqLocale);
-        reqLocale = requestLocale(input?.locale, acceptLanguage);
-        if (!input || typeof input !== 'object' || Array.isArray(input)) {
-          throw new Error(t('backend.errors.invalidPayload', undefined, reqLocale));
-        }
-        if (input.reset === true) {
-          await changeConfig(config => { delete config.workStates; }, configOptions);
-          return json(200, { ok: true, workStates: defaultWorkStates(reqLocale) });
-        }
-        if (!Array.isArray(input.workStates) || !input.workStates.length) {
-          throw new Error(t('backend.errors.invalidPayload', undefined, reqLocale));
-        }
-        const cleaned = sanitizeWorkStates(input.workStates, reqLocale);
-        await changeConfig(config => { config.workStates = cleaned; }, configOptions);
-        return json(200, { ok: true, workStates: cleaned });
-      }
-      if (method === 'POST' && pathname === '/api/ticket-in-progress/clear') {
-        const input = parseJsonBody(contentType, rawBody, reqLocale);
-        reqLocale = requestLocale(input?.locale, acceptLanguage);
-        const projectId = input && typeof input.projectId === 'string' ? input.projectId.trim() : '';
-        const ticketPath = input && typeof input.path === 'string' ? normalizeTicketPath(input.path) : null;
-        if (!projectId || !ticketPath) throw new Error(t('backend.errors.ticketTargetRequired', undefined, reqLocale));
-        await updateTicketOverlay(overlayPath, store => clearTicketInProgress(store, { projectId, path: ticketPath }));
         return json(200, { ok: true });
       }
       if (method === 'GET' && assets[pathname]) {

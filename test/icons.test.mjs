@@ -137,8 +137,7 @@ describe('inline SVG icon set', () => {
         hasCheckPrompt: true,
         isDesktop: false,
       }),
-      ...buildDocMenuItems({ project, relPath: '.scratch/demo/issues/01.md', kind: 'issue', issue: { complete: false, cancelled: false } }),
-      ...buildDocMenuItems({ project, relPath: '.scratch/demo/issues/01.md', kind: 'issue', issue: { complete: false, cancelled: false, inProgress: { state: 'in-progress' } } }),
+      ...buildDocMenuItems({ project, relPath: '.scratch/demo/issues/01.md', kind: 'issue' }),
     ].filter(item => item.type !== 'separator');
     for (const item of menuSets) {
       assert.ok(item.icon, 'menu item ' + item.id + ' is missing an icon');

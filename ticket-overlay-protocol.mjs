@@ -1,40 +1,51 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isPathAllowedByRoots, resolveAuthorizedRoots, slash, within } from './catalog.mjs';
+import { slash, within } from './catalog.mjs';
 import { t } from './public/i18n.mjs';
-import {
-  TICKET_IN_PROGRESS,
-  TICKET_NOTE_MAX_LENGTH,
-  resolveWorkState,
-  ticketPathKey,
-} from './ticket-overlay.mjs';
+import { normalizeTicketPath, ticketPathKey } from './ticket-overlay.mjs';
 
 /**
  * Declarative, presentation-agnostic ticket overlay protocol.
  *
- * Keeps the workbench's overlay surface thin and predictable: built-in sources
- * (local work states and companion `assessment.json` files) and user/AI
- * declarative JSON overlays (`<feature>/overlays/*.json` and workbench-local
- * `<dataDir>/overlays/<projectId>/*.json`) project into one closed set of
- * plain-text slots and semantic tones. The protocol never emits HTML, links,
- * scripts or inline styles, and never leaks host file paths.
+ * Discovers read-only declarative JSON definitions from exactly two tiers:
+ *   1. User-level:    `~/.matt-deck/overlays/*.json`
+ *   2. Project-level: `<projectRoot>/.matt-deck/overlays/*.json`
+ *
+ * A project-level definition with the same layer `id` replaces the entire
+ * user-level definition before matching ticket entries strictly by
+ * project-relative path (no per-ticket merging and no basename guessing).
+ * Runtime state files (`*.deck-state.json`) are never parsed as definitions.
+ * Built-in companion `assessment.json` files continue to project into the
+ * read-only `assessment` layer. Static ticket entries never inject
+ * interactive controls, HTML, scripts, links, or inline styles.
  */
 
-export const OVERLAY_LAYER_IN_PROGRESS = 'in-progress';
 export const OVERLAY_LAYER_ASSESSMENT = 'assessment';
+export const OVERLAY_DIR_NAME = '.matt-deck';
+export const OVERLAY_SUBDIR = 'overlays';
+export const OVERLAY_RUNTIME_STATE_SUFFIX = '.deck-state.json';
 export const OVERLAY_CARD_MAX_BADGES = 3;
 export const OVERLAY_MAX_TOOLTIP_LINES = 6;
 export const OVERLAY_TONES = Object.freeze(['neutral', 'info', 'warn', 'danger', 'accent']);
-export const OVERLAY_LAYER_KINDS = Object.freeze(['local-interactive', 'companion-readonly', 'custom']);
-export const OVERLAY_LAYER_SOURCES = Object.freeze(['builtin', 'project', 'local', 'both']);
-export const OVERLAY_DOCK_INTERACTIVE_KINDS = Object.freeze(['in-progress']);
+export const OVERLAY_LAYER_KINDS = Object.freeze(['companion-readonly', 'custom']);
+export const OVERLAY_LAYER_SOURCES = Object.freeze(['builtin', 'user', 'project']);
 export const CUSTOM_OVERLAY_SCHEMA_VERSION = 1;
+export const OVERLAY_STATE_SCHEMA_VERSION = 1;
 export const CUSTOM_OVERLAY_MAX_BYTES = 256 * 1024;
 export const CUSTOM_OVERLAY_MAX_FILES = 20;
+export const OVERLAY_INTERACTIVE_SELECTIONS = Object.freeze(['single', 'multiple']);
+export const OVERLAY_INTERACTIVE_MAX_OPTIONS = 6;
+export const OVERLAY_INTERACTIVE_LABEL_MAX_LENGTH = 32;
+export const OVERLAY_INTERACTIVE_NOTE_MAX_LENGTH = 200;
+export const OVERLAY_AUTO_CLEAR_CONDITIONS = Object.freeze(['complete', 'cancelled', 'awaiting-human-acceptance']);
 
-const RESERVED_CUSTOM_LAYER_IDS = new Set([OVERLAY_LAYER_IN_PROGRESS, OVERLAY_LAYER_ASSESSMENT, '__proto__', 'constructor', 'prototype']);
+const SAFE_LAYER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SAFE_OPTION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const RESERVED_CUSTOM_LAYER_IDS = new Set([OVERLAY_LAYER_ASSESSMENT, '__proto__', 'constructor', 'prototype']);
+const RESERVED_OPTION_IDS = new Set(['__proto__', 'constructor', 'prototype']);
 const ASSESSMENT_DIMENSIONS = Object.freeze(['scope', 'logic', 'uncertainty', 'compatibility', 'verification']);
-const ASSESSMENT_DIAGNOSTIC_REASONS = new Set(['format', 'version', 'source', 'coverage', 'spec', 'read']);
+const ASSESSMENT_DIAGNOSTIC_REASONS = new Set(['format', 'version', 'source', 'coverage', 'spec', 'map', 'read']);
 const ASSESSMENT_RISK_TONES = Object.freeze({
   low: 'neutral',
   medium: 'warn',
@@ -43,6 +54,88 @@ const ASSESSMENT_RISK_TONES = Object.freeze({
 });
 
 const isRecord = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+/** Return true when a filename belongs to a per-project runtime state snapshot. */
+export function isRuntimeOverlayStateFile(fileName) {
+  return String(fileName ?? '').toLowerCase().endsWith(OVERLAY_RUNTIME_STATE_SUFFIX);
+}
+
+/** Return true when a normalized layer id is safe and not reserved. */
+export function isSafeOverlayLayerId(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim().toLowerCase();
+  return SAFE_LAYER_ID_RE.test(trimmed) && !RESERVED_CUSTOM_LAYER_IDS.has(trimmed);
+}
+
+/** Normalize and validate an interactive option id. Returns '' when invalid. */
+export function sanitizeOverlayOptionId(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().toLowerCase();
+  return SAFE_OPTION_ID_RE.test(trimmed) && !RESERVED_OPTION_IDS.has(trimmed) ? trimmed : '';
+}
+
+/** Return true when a ticket's native observable state matches any declared auto-clear condition. */
+export function matchesAutoClearCondition(issue, autoClearWhen) {
+  if (!issue || !Array.isArray(autoClearWhen) || !autoClearWhen.length) return false;
+  if (autoClearWhen.includes('complete') && Boolean(issue.complete)) return true;
+  if (autoClearWhen.includes('cancelled') && Boolean(issue.cancelled)) return true;
+  if (autoClearWhen.includes('awaiting-human-acceptance') && Boolean(issue.acceptance)) return true;
+  return false;
+}
+
+/**
+ * Validate and normalize an interactive layer declaration.
+ * Returns null when any constraint fails:
+ *   - selection must be 'single' or 'multiple'
+ *   - options must be 1..6 objects with unique safe id, 1..32 char label, and allowed tone
+ *   - allowNote (optional) must be boolean (default false)
+ *   - autoClearWhen (optional) must be a subset of complete/cancelled/awaiting-human-acceptance
+ */
+export function parseInteractiveOverlaySchema(raw) {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.selection !== 'string' || !OVERLAY_INTERACTIVE_SELECTIONS.includes(raw.selection)) return null;
+  if (!Array.isArray(raw.options) || raw.options.length < 1 || raw.options.length > OVERLAY_INTERACTIVE_MAX_OPTIONS) return null;
+
+  const seenIds = new Set();
+  const options = [];
+  for (const item of raw.options) {
+    if (!isRecord(item)) return null;
+    const id = sanitizeOverlayOptionId(item.id);
+    if (!id || seenIds.has(id)) return null;
+    if (typeof item.label !== 'string') return null;
+    const label = sanitizeOverlayText(item.label, { maxLength: 100 });
+    if (!label || Array.from(label).length > OVERLAY_INTERACTIVE_LABEL_MAX_LENGTH) return null;
+    let tone = 'neutral';
+    if (item.tone !== undefined) {
+      if (typeof item.tone !== 'string' || !OVERLAY_TONES.includes(item.tone)) return null;
+      tone = item.tone;
+    }
+    seenIds.add(id);
+    options.push({ id, label, tone });
+  }
+
+  let allowNote = false;
+  if (raw.allowNote !== undefined) {
+    if (typeof raw.allowNote !== 'boolean') return null;
+    allowNote = raw.allowNote;
+  }
+
+  const autoClearWhen = [];
+  if (raw.autoClearWhen !== undefined) {
+    if (!Array.isArray(raw.autoClearWhen)) return null;
+    for (const cond of raw.autoClearWhen) {
+      if (typeof cond !== 'string' || !OVERLAY_AUTO_CLEAR_CONDITIONS.includes(cond)) return null;
+      if (!autoClearWhen.includes(cond)) autoClearWhen.push(cond);
+    }
+  }
+
+  return {
+    selection: raw.selection,
+    options,
+    allowNote,
+    autoClearWhen,
+  };
+}
 
 /**
  * Normalize untrusted free text into safe plain text: strip control
@@ -72,12 +165,19 @@ export function sanitizeOverlayLayer(raw) {
   if (!id || !label) return null;
   const kind = typeof raw.kind === 'string' && OVERLAY_LAYER_KINDS.includes(raw.kind) ? raw.kind : 'custom';
   const source = typeof raw.source === 'string' && OVERLAY_LAYER_SOURCES.includes(raw.source) ? raw.source : null;
+  const interactive = raw.interactive !== undefined ? parseInteractiveOverlaySchema(raw.interactive) : null;
+  const stateRelPath = typeof raw.stateRelPath === 'string' && raw.stateRelPath ? raw.stateRelPath : null;
+  const stateError = typeof raw.stateError === 'string' && raw.stateError ? raw.stateError : null;
   return {
     id,
     label,
     defaultEnabled: Boolean(raw.defaultEnabled),
     kind,
     ...(source ? { source } : {}),
+    ...(interactive ? { interactive } : {}),
+    ...(typeof raw.stateFileExists === 'boolean' ? { stateFileExists: raw.stateFileExists } : {}),
+    ...(stateRelPath ? { stateRelPath } : {}),
+    ...(stateError ? { stateError } : {}),
   };
 }
 
@@ -138,31 +238,10 @@ function sanitizeDockSection(raw) {
   return section;
 }
 
-function sanitizeDockInteractive(raw) {
-  if (!isRecord(raw)) return null;
-  if (typeof raw.kind !== 'string' || !OVERLAY_DOCK_INTERACTIVE_KINDS.includes(raw.kind)) return null;
-  const label = sanitizeOverlayText(raw.label, { maxLength: 80 });
-  if (!label) return null;
-  const maxLength = Number.isInteger(raw.maxLength) && raw.maxLength > 0
-    ? Math.min(raw.maxLength, TICKET_NOTE_MAX_LENGTH)
-    : TICKET_NOTE_MAX_LENGTH;
-  const stateId = sanitizeOverlayText(raw.stateId ?? '', { maxLength: 64 });
-  return {
-    kind: raw.kind,
-    active: Boolean(raw.active),
-    ...(stateId ? { stateId } : {}),
-    ...(raw.deleted === true ? { deleted: true } : {}),
-    label,
-    tone: sanitizeOverlayTone(raw.tone, 'accent'),
-    note: sanitizeOverlayText(raw.note ?? '', { maxLength }),
-    updatedAt: sanitizeOverlayText(raw.updatedAt ?? '', { maxLength: 64 }),
-    maxLength,
-  };
-}
-
 /**
- * Sanitize one ticket's overlay slot record for a single layer. Returns null
- * when none of the declarative slots carry usable content.
+ * Sanitize one ticket's read-only overlay slot record for a single layer.
+ * Returns null when none of the declarative read-only slots carry usable
+ * content. Static ticket entries can never emit interactive controls.
  */
 export function sanitizeOverlayEntry(raw) {
   if (!isRecord(raw)) return null;
@@ -209,8 +288,6 @@ export function sanitizeOverlayEntry(raw) {
     }
     if (tooltipLines.length) entry.tooltipLines = tooltipLines;
   }
-  const dockInteractive = sanitizeDockInteractive(raw.dockInteractive);
-  if (dockInteractive) entry.dockInteractive = dockInteractive;
   if (Array.isArray(raw.dockSections)) {
     const dockSections = [];
     for (const item of raw.dockSections) {
@@ -222,30 +299,29 @@ export function sanitizeOverlayEntry(raw) {
   return Object.keys(entry).length ? entry : null;
 }
 
-function sanitizeCustomLayerId(raw, fallbackStem) {
-  const fromRaw = sanitizeOverlayText(raw ?? '', { maxLength: 48 })
+function diagnosticFallbackId(stem) {
+  const cleaned = sanitizeOverlayText(stem ?? '', { maxLength: 48 })
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  const fromStem = sanitizeOverlayText(fallbackStem ?? '', { maxLength: 48 })
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  let id = fromRaw || fromStem || 'custom';
-  if (RESERVED_CUSTOM_LAYER_IDS.has(id)) id = 'custom-' + id;
-  return id.slice(0, 64);
+  if (!cleaned || RESERVED_CUSTOM_LAYER_IDS.has(cleaned)) return 'custom';
+  return cleaned.slice(0, 64);
 }
 
 /**
- * Lenient parser for user/AI-authored declarative overlay JSON files.
- * Unknown fields are ignored, missing `id`/`label` default from the filename,
- * bad tones downgrade to `neutral`, and invalid individual ticket rows are
- * skipped with friendly diagnostics rather than rejecting the whole file.
+ * Validate and parse one declarative read-only overlay definition JSON file.
+ * Rejects malformed JSON, non-object roots, unsupported `schemaVersion`,
+ * invalid or reserved explicit `id`, non-string/empty explicit `label`,
+ * non-boolean `defaultEnabled`, and missing `tickets` objects with locatable
+ * diagnostics. Unknown top-level fields are ignored for forward compatibility,
+ * and static ticket entries can never inject interactive controls.
  */
-export function parseCustomOverlayDocument(rawText, { fileName = 'overlay.json' } = {}) {
-  const stem = path.basename(String(fileName || 'overlay.json')).replace(/\.json$/i, '') || 'custom';
-  const safeFile = sanitizeOverlayText(path.basename(String(fileName || 'overlay.json')), { maxLength: 80 }) || 'overlay.json';
-  const fallbackId = sanitizeCustomLayerId('', stem);
+export function parseCustomOverlayDocument(rawText, { fileName = 'overlay.json', scope = 'project' } = {}) {
+  const baseName = path.basename(String(fileName || 'overlay.json'));
+  const stem = baseName.replace(/\.json$/i, '') || 'custom';
+  const safeFile = sanitizeOverlayText(baseName, { maxLength: 80 }) || 'overlay.json';
+  const fallbackId = diagnosticFallbackId(stem);
+  const safeScope = scope === 'user' ? 'user' : 'project';
 
   let parsed;
   try {
@@ -254,56 +330,118 @@ export function parseCustomOverlayDocument(rawText, { fileName = 'overlay.json' 
     return {
       ok: false,
       layerId: fallbackId,
-      diagnostic: { layerId: fallbackId, file: safeFile, code: 'json', tone: 'danger' },
+      diagnostic: { layerId: fallbackId, file: safeFile, scope: safeScope, code: 'json', tone: 'danger' },
     };
   }
   if (!isRecord(parsed)) {
     return {
       ok: false,
       layerId: fallbackId,
-      diagnostic: { layerId: fallbackId, file: safeFile, code: 'object', tone: 'danger' },
+      diagnostic: { layerId: fallbackId, file: safeFile, scope: safeScope, code: 'object', tone: 'danger' },
     };
   }
   if (parsed.schemaVersion !== undefined && parsed.schemaVersion !== CUSTOM_OVERLAY_SCHEMA_VERSION) {
-    const id = sanitizeCustomLayerId(parsed.id, stem);
     return {
       ok: false,
-      layerId: id,
-      diagnostic: { layerId: id, file: safeFile, code: 'version', tone: 'warn' },
+      layerId: fallbackId,
+      diagnostic: { layerId: fallbackId, file: safeFile, scope: safeScope, code: 'version', tone: 'warn' },
     };
   }
-  const id = sanitizeCustomLayerId(parsed.id, stem);
-  const label = sanitizeOverlayText(parsed.label, { maxLength: 80 })
-    || sanitizeOverlayText(stem, { maxLength: 80 })
-    || id;
-  if (!isRecord(parsed.tickets)) {
+
+  let id;
+  if (parsed.id !== undefined) {
+    if (typeof parsed.id !== 'string' || !isSafeOverlayLayerId(parsed.id)) {
+      return {
+        ok: false,
+        layerId: fallbackId,
+        diagnostic: { layerId: fallbackId, file: safeFile, scope: safeScope, code: 'invalidId', tone: 'danger' },
+      };
+    }
+    id = parsed.id.trim().toLowerCase();
+  } else {
+    const derived = stem.trim().toLowerCase();
+    if (!isSafeOverlayLayerId(derived)) {
+      return {
+        ok: false,
+        layerId: fallbackId,
+        diagnostic: { layerId: fallbackId, file: safeFile, scope: safeScope, code: 'invalidId', tone: 'danger' },
+      };
+    }
+    id = derived;
+  }
+
+  let label;
+  if (parsed.label !== undefined) {
+    if (typeof parsed.label !== 'string') {
+      return {
+        ok: false,
+        layerId: id,
+        diagnostic: { layerId: id, file: safeFile, scope: safeScope, code: 'invalidField', tone: 'danger' },
+      };
+    }
+    label = sanitizeOverlayText(parsed.label, { maxLength: 80 });
+    if (!label) {
+      return {
+        ok: false,
+        layerId: id,
+        diagnostic: { layerId: id, file: safeFile, scope: safeScope, code: 'invalidField', tone: 'danger' },
+      };
+    }
+  } else {
+    label = sanitizeOverlayText(stem, { maxLength: 80 }) || id;
+  }
+
+  if (parsed.defaultEnabled !== undefined && typeof parsed.defaultEnabled !== 'boolean') {
     return {
       ok: false,
       layerId: id,
-      diagnostic: { layerId: id, file: safeFile, code: 'tickets', tone: 'warn' },
+      diagnostic: { layerId: id, file: safeFile, scope: safeScope, code: 'invalidField', tone: 'danger' },
+    };
+  }
+
+  let interactive = null;
+  if (parsed.interactive !== undefined) {
+    interactive = parseInteractiveOverlaySchema(parsed.interactive);
+    if (!interactive) {
+      return {
+        ok: false,
+        layerId: id,
+        diagnostic: { layerId: id, file: safeFile, scope: safeScope, code: 'invalidField', tone: 'danger' },
+      };
+    }
+  }
+
+  if (parsed.tickets === undefined && !interactive) {
+    return {
+      ok: false,
+      layerId: id,
+      diagnostic: { layerId: id, file: safeFile, scope: safeScope, code: 'tickets', tone: 'warn' },
+    };
+  }
+  if (parsed.tickets !== undefined && !isRecord(parsed.tickets)) {
+    return {
+      ok: false,
+      layerId: id,
+      diagnostic: { layerId: id, file: safeFile, scope: safeScope, code: 'tickets', tone: 'warn' },
     };
   }
 
   const entries = [];
   let skippedInvalid = 0;
-  for (const [ticketKey, rawEntry] of Object.entries(parsed.tickets)) {
-    const cleanKey = sanitizeOverlayText(ticketKey, { maxLength: 260 });
-    if (!cleanKey) {
-      skippedInvalid += 1;
-      continue;
+  if (isRecord(parsed.tickets)) {
+    for (const [ticketKey, rawEntry] of Object.entries(parsed.tickets)) {
+      const cleanKey = sanitizeOverlayText(ticketKey, { maxLength: 260 });
+      if (!cleanKey) {
+        skippedInvalid += 1;
+        continue;
+      }
+      const sanitized = sanitizeOverlayEntry(rawEntry);
+      if (!sanitized) {
+        skippedInvalid += 1;
+        continue;
+      }
+      entries.push({ key: cleanKey, entry: sanitized });
     }
-    const sanitized = sanitizeOverlayEntry(rawEntry);
-    if (!sanitized) {
-      skippedInvalid += 1;
-      continue;
-    }
-    // Custom read-only overlays never supply interactive dock controls.
-    if (sanitized.dockInteractive) delete sanitized.dockInteractive;
-    if (!Object.keys(sanitized).length) {
-      skippedInvalid += 1;
-      continue;
-    }
-    entries.push({ key: cleanKey, entry: sanitized });
   }
 
   const layer = sanitizeOverlayLayer({
@@ -311,93 +449,239 @@ export function parseCustomOverlayDocument(rawText, { fileName = 'overlay.json' 
     label,
     defaultEnabled: parsed.defaultEnabled !== false,
     kind: 'custom',
+    source: safeScope,
+    ...(interactive ? { interactive } : {}),
   });
 
   return {
     ok: true,
     file: safeFile,
+    scope: safeScope,
     layer,
     entries,
     skippedInvalid,
   };
 }
 
-function normalizeLookupKey(raw) {
-  const value = slash(String(raw ?? '').trim()).replace(/^\.\//, '');
-  if (!value || value.includes('\0') || value.startsWith('/') || value.startsWith('../') || value.includes('/../')) return '';
-  return value;
+export function serializeTicketsMap(ticketsMap) {
+  const out = {};
+  const entries = [...ticketsMap.values()].sort((a, b) => a.path.localeCompare(b.path, 'en'));
+  for (const rec of entries) {
+    if (!rec?.path || !Array.isArray(rec.selected) || !rec.selected.length) continue;
+    const item = {
+      selected: rec.selected,
+      note: rec.note || '',
+      updatedAt: rec.updatedAt || '',
+      optionSnapshots: rec.optionSnapshots || {},
+    };
+    out[rec.path] = item;
+  }
+  return out;
 }
 
-function buildFeatureTicketMatcher(relDir, issues) {
-  const base = relDir === '.' ? '' : relDir + '/';
-  const byRel = new Map();
-  const byProject = new Map();
-  const byBasename = new Map();
-  for (const issue of issues ?? []) {
-    if (!issue?.path) continue;
-    const projectPath = slash(issue.path);
-    byProject.set(ticketPathKey(projectPath), issue.path);
-    const featureRel = base && projectPath.startsWith(base) ? projectPath.slice(base.length) : projectPath;
-    byRel.set(ticketPathKey(featureRel), issue.path);
-    const baseKey = ticketPathKey(path.posix.basename(projectPath));
-    const list = byBasename.get(baseKey) ?? [];
-    list.push(issue.path);
-    byBasename.set(baseKey, list);
+export function resolveWinningDefinitions(userOverlays, projectOverlays) {
+  const winners = new Map();
+  for (const def of userOverlays?.definitions ?? []) {
+    if (!def?.layer?.id || def.layer.id === OVERLAY_LAYER_ASSESSMENT) continue;
+    winners.set(def.layer.id, { ...def, scope: 'user' });
   }
-  return rawKey => {
-    const clean = normalizeLookupKey(rawKey);
-    if (!clean) return { status: 'missing' };
-    const key = ticketPathKey(clean);
-    if (byRel.has(key)) return { status: 'matched', path: byRel.get(key) };
-    if (byProject.has(key)) return { status: 'matched', path: byProject.get(key) };
-    if (!clean.includes('/')) {
-      const hits = byBasename.get(key);
-      if (hits?.length === 1) return { status: 'matched', path: hits[0] };
-      if (hits?.length > 1) return { status: 'ambiguous' };
+  for (const def of projectOverlays?.definitions ?? []) {
+    if (!def?.layer?.id || def.layer.id === OVERLAY_LAYER_ASSESSMENT) continue;
+    winners.set(def.layer.id, { ...def, scope: 'project' });
+  }
+  // A broken project declaration may shadow a user rule, even under another filename.
+  const uncertain = projectOverlays?.diagnostics ?? [];
+  for (const [id, def] of winners) {
+    if (!def.layer.interactive) continue;
+    const ambiguous = (def.scope === 'user' && uncertain.some(d => d.code !== 'duplicateId' || d.layerId === id))
+      || (def.scope === 'user' ? userOverlays : projectOverlays)?.diagnostics?.some(d => d.code === 'duplicateId' && d.layerId === id);
+    if (ambiguous) winners.set(id, { ...def, uncertain: true });
+  }
+  return winners;
+}
+
+/**
+ * Compute a deterministic SHA-256 version token for one ticket's interactive
+ * overlay record. Returns null when the ticket has no stored selection.
+ */
+export function computeOverlayRecordVersion(record) {
+  if (!isRecord(record) || !Array.isArray(record.selected) || !record.selected.length) return null;
+  const canonicalSnapshots = {};
+  if (isRecord(record.optionSnapshots)) {
+    for (const key of Object.keys(record.optionSnapshots).sort()) {
+      const snap = record.optionSnapshots[key];
+      if (!isRecord(snap) || typeof snap.label !== 'string' || !snap.label) continue;
+      canonicalSnapshots[key] = {
+        label: snap.label,
+        tone: sanitizeOverlayTone(snap.tone, 'neutral'),
+      };
     }
-    return { status: 'missing' };
+  }
+  const payload = JSON.stringify({
+    selected: record.selected,
+    note: typeof record.note === 'string' ? record.note : '',
+    updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : '',
+    optionSnapshots: canonicalSnapshots,
+  });
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+/**
+ * Strictly parse one per-project runtime state snapshot (`<layerId>.deck-state.json`).
+ * Rejects malformed JSON, non-object roots, unknown schemaVersion, invalid or
+ * mismatched layerId, and non-object tickets so callers never overwrite corrupted
+ * or future-version state files.
+ */
+export function parseOverlayStateDocument(rawText, { fileName = 'state.deck-state.json', expectedLayerId = '' } = {}) {
+  const baseName = path.basename(String(fileName || 'state.deck-state.json'));
+  const stem = baseName.replace(/\.deck-state\.json$/i, '') || 'custom';
+  const safeFile = sanitizeOverlayText(baseName, { maxLength: 100 }) || 'state.deck-state.json';
+  const fallbackId = diagnosticFallbackId(stem);
+
+  let parsed;
+  try {
+    parsed = JSON.parse(String(rawText ?? '').replace(/^\uFEFF/, ''));
+  } catch {
+    return {
+      ok: false,
+      code: 'corrupted',
+      layerId: fallbackId,
+      diagnostic: { layerId: fallbackId, file: safeFile, scope: 'project', code: 'stateJson', tone: 'danger' },
+    };
+  }
+  if (!isRecord(parsed)) {
+    return {
+      ok: false,
+      code: 'corrupted',
+      layerId: fallbackId,
+      diagnostic: { layerId: fallbackId, file: safeFile, scope: 'project', code: 'stateObject', tone: 'danger' },
+    };
+  }
+  if (parsed.schemaVersion !== OVERLAY_STATE_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      code: 'version',
+      layerId: fallbackId,
+      diagnostic: { layerId: fallbackId, file: safeFile, scope: 'project', code: 'stateVersion', tone: 'warn' },
+    };
+  }
+  if (typeof parsed.layerId !== 'string' || !isSafeOverlayLayerId(parsed.layerId)) {
+    return {
+      ok: false,
+      code: 'corrupted',
+      layerId: fallbackId,
+      diagnostic: { layerId: fallbackId, file: safeFile, scope: 'project', code: 'stateLayerMismatch', tone: 'warn' },
+    };
+  }
+  const layerId = parsed.layerId.trim().toLowerCase();
+  const expected = expectedLayerId ? String(expectedLayerId).trim().toLowerCase() : stem.trim().toLowerCase();
+  if (expected && layerId !== expected) {
+    return {
+      ok: false,
+      code: 'corrupted',
+      layerId: expected || fallbackId,
+      diagnostic: { layerId: expected || fallbackId, file: safeFile, scope: 'project', code: 'stateLayerMismatch', tone: 'warn' },
+    };
+  }
+  if (!isRecord(parsed.tickets)) {
+    return {
+      ok: false,
+      code: 'corrupted',
+      layerId,
+      diagnostic: { layerId, file: safeFile, scope: 'project', code: 'stateTickets', tone: 'danger' },
+    };
+  }
+
+  const tickets = new Map();
+  const malformed = () => ({
+    ok: false, code: 'corrupted', layerId,
+    diagnostic: { layerId, file: safeFile, scope: 'project', code: 'stateObject', tone: 'danger' },
+  });
+  for (const [rawKey, rawRec] of Object.entries(parsed.tickets)) {
+    const ticketPath = normalizeTicketPath(rawKey);
+    if (!ticketPath || !isRecord(rawRec) || !Array.isArray(rawRec.selected)) {
+      return malformed();
+    }
+    const selected = [];
+    for (const item of rawRec.selected) {
+      const optId = sanitizeOverlayOptionId(item);
+      if (optId && !selected.includes(optId)) selected.push(optId);
+    }
+    if (!selected.length || selected.length !== rawRec.selected.length ||
+        tickets.has(ticketPathKey(ticketPath)) ||
+        (rawRec.note !== undefined && (typeof rawRec.note !== 'string' || Array.from(rawRec.note).length > OVERLAY_INTERACTIVE_NOTE_MAX_LENGTH)) ||
+        (rawRec.updatedAt !== undefined && typeof rawRec.updatedAt !== 'string') ||
+        (rawRec.optionSnapshots !== undefined && !isRecord(rawRec.optionSnapshots))) {
+      return malformed();
+    }
+    const note = typeof rawRec.note === 'string'
+      ? sanitizeOverlayText(rawRec.note, { maxLength: OVERLAY_INTERACTIVE_NOTE_MAX_LENGTH })
+      : '';
+    const updatedAt = typeof rawRec.updatedAt === 'string'
+      ? sanitizeOverlayText(rawRec.updatedAt, { maxLength: 64 })
+      : '';
+    const optionSnapshots = {};
+    if (isRecord(rawRec.optionSnapshots)) {
+      for (const [optKey, snap] of Object.entries(rawRec.optionSnapshots)) {
+        const cleanOpt = sanitizeOverlayOptionId(optKey);
+        if (!cleanOpt || !isRecord(snap)) return malformed();
+        const label = sanitizeOverlayText(snap.label, { maxLength: OVERLAY_INTERACTIVE_LABEL_MAX_LENGTH });
+        if (!label) return malformed();
+        optionSnapshots[cleanOpt] = {
+          label,
+          tone: sanitizeOverlayTone(snap.tone, 'neutral'),
+        };
+      }
+    }
+    tickets.set(ticketPathKey(ticketPath), {
+      path: ticketPath,
+      selected,
+      note,
+      updatedAt,
+      optionSnapshots,
+    });
+  }
+
+  return {
+    ok: true,
+    layerId,
+    file: safeFile,
+    tickets,
+    skippedInvalid: 0,
   };
 }
 
-function buildProjectTicketMatcher(features) {
+function normalizeLookupKey(raw) {
+  const value = slash(String(raw ?? '').trim()).replace(/^\.\//, '');
+  if (!value || value.includes('\0') || value.startsWith('/') || /^[a-zA-Z]:/.test(value) || value === '..' || value.startsWith('../') || value.includes('/../')) {
+    return '';
+  }
+  return value;
+}
+
+/**
+ * Strictly match overlay ticket keys against project-relative paths across
+ * all features of one project. Never guesses by basename or feature tail, so
+ * same-named tickets in different specs always stay independent.
+ */
+function buildProjectRelativeTicketMatcher(features) {
   const byProject = new Map();
-  const byFeatureTail = new Map();
-  const byBasename = new Map();
   for (const feature of features ?? []) {
-    const base = feature?.id && feature.id !== '.' ? feature.id + '/' : '';
     for (const issue of feature?.issues ?? []) {
       if (!issue?.path) continue;
       const projectPath = slash(issue.path);
       byProject.set(ticketPathKey(projectPath), issue.path);
-      const tail = base && projectPath.startsWith(base) ? projectPath.slice(base.length) : projectPath;
-      const tailKey = ticketPathKey(tail);
-      const tailList = byFeatureTail.get(tailKey) ?? [];
-      tailList.push(issue.path);
-      byFeatureTail.set(tailKey, tailList);
-      const baseKey = ticketPathKey(path.posix.basename(projectPath));
-      const baseList = byBasename.get(baseKey) ?? [];
-      baseList.push(issue.path);
-      byBasename.set(baseKey, baseList);
     }
   }
   return rawKey => {
     const clean = normalizeLookupKey(rawKey);
     if (!clean) return { status: 'missing' };
-    const key = ticketPathKey(clean);
-    if (byProject.has(key)) return { status: 'matched', path: byProject.get(key) };
-    const tailHits = byFeatureTail.get(key);
-    if (tailHits?.length === 1) return { status: 'matched', path: tailHits[0] };
-    if (tailHits?.length > 1) return { status: 'ambiguous' };
-    if (!clean.includes('/')) {
-      const baseHits = byBasename.get(key);
-      if (baseHits?.length === 1) return { status: 'matched', path: baseHits[0] };
-      if (baseHits?.length > 1) return { status: 'ambiguous' };
-    }
-    return { status: 'missing' };
+    const hit = byProject.get(ticketPathKey(clean));
+    return hit ? { status: 'matched', path: hit } : { status: 'missing' };
   };
 }
 
-async function readTrustedOverlayFile(filePath, logicalPath, boundary, maxBytes) {
+async function readSafeOverlayFile(filePath, allowedDirReal, maxBytes) {
   const lstat = await fs.lstat(filePath);
   if (lstat.isSymbolicLink() || !lstat.isFile()) {
     throw Object.assign(new Error('untrusted'), { overlayCode: 'source' });
@@ -406,7 +690,7 @@ async function readTrustedOverlayFile(filePath, logicalPath, boundary, maxBytes)
     throw Object.assign(new Error('oversize'), { overlayCode: 'size' });
   }
   const real = await fs.realpath(filePath);
-  if (!isPathAllowedByRoots(logicalPath, real, boundary)) {
+  if (!within(allowedDirReal, real)) {
     throw Object.assign(new Error('outside'), { overlayCode: 'source' });
   }
   const handle = await fs.open(real, 'r');
@@ -414,121 +698,285 @@ async function readTrustedOverlayFile(filePath, logicalPath, boundary, maxBytes)
     const stat = await handle.stat();
     if (!stat.isFile()) throw Object.assign(new Error('untrusted'), { overlayCode: 'source' });
     if (stat.size > maxBytes) throw Object.assign(new Error('oversize'), { overlayCode: 'size' });
-    return await handle.readFile({ encoding: 'utf8' });
+    return new TextDecoder('utf-8', { fatal: true }).decode(await handle.readFile());
   } finally {
     await handle.close();
   }
 }
 
-/**
- * Scan `<feature>/overlays/*.json` inside the project's authorized path
- * boundary. Missing `overlays/` directories quietly return `undefined`.
- */
-export async function readFeatureCustomOverlays(root, relDir, issues, maxBytes = CUSTOM_OVERLAY_MAX_BYTES, boundary = null) {
+async function readOverlayDefinitionsDir(dirPath, { scope, rootReal = '', displayDir = 'overlays', maxBytes = CUSTOM_OVERLAY_MAX_BYTES } = {}) {
+  const safeScope = scope === 'user' ? 'user' : 'project';
   const limit = Math.min(Number(maxBytes) || CUSTOM_OVERLAY_MAX_BYTES, CUSTOM_OVERLAY_MAX_BYTES);
-  const context = boundary ?? await resolveAuthorizedRoots(root, []);
-  let canonicalRoot;
-  try {
-    canonicalRoot = await fs.realpath(root);
-  } catch {
-    return undefined;
-  }
-  const base = relDir === '.' ? '' : relDir + '/';
-  const logicalDir = base + 'overlays';
-  const overlaysDir = path.join(path.resolve(canonicalRoot, relDir), 'overlays');
+  const definitions = [];
+  const diagnostics = [];
+  if (!dirPath) return { definitions, diagnostics };
 
   let dirLstat;
   try {
-    dirLstat = await fs.lstat(overlaysDir);
-  } catch {
-    return undefined;
+    dirLstat = await fs.lstat(dirPath);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { definitions, diagnostics };
+    diagnostics.push({ layerId: 'custom', file: displayDir, scope: safeScope, code: 'read', tone: 'warn' });
+    return { definitions, diagnostics };
   }
-  if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) return undefined;
+  if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
+    diagnostics.push({ layerId: 'custom', file: displayDir, scope: safeScope, code: 'source', tone: 'warn' });
+    return { definitions, diagnostics };
+  }
+
   let dirReal;
   try {
-    dirReal = await fs.realpath(overlaysDir);
+    dirReal = await fs.realpath(dirPath);
   } catch {
-    return undefined;
+    diagnostics.push({ layerId: 'custom', file: displayDir, scope: safeScope, code: 'read', tone: 'warn' });
+    return { definitions, diagnostics };
   }
-  if (!isPathAllowedByRoots(logicalDir, dirReal, context, { allowMountItself: true })) return undefined;
+  if (rootReal && !within(rootReal, dirReal)) {
+    diagnostics.push({ layerId: 'custom', file: displayDir, scope: safeScope, code: 'source', tone: 'warn' });
+    return { definitions, diagnostics };
+  }
 
   let dirents;
   try {
     dirents = await fs.readdir(dirReal, { withFileTypes: true });
   } catch {
-    return undefined;
+    diagnostics.push({ layerId: 'custom', file: displayDir, scope: safeScope, code: 'read', tone: 'warn' });
+    return { definitions, diagnostics };
   }
+
+  // Runtime state files (`*.deck-state.json`) never enter definition scanning.
   const jsonNames = dirents
-    .filter(entry => /\.json$/i.test(entry.name))
+    .filter(entry => /\.json$/i.test(entry.name) && !isRuntimeOverlayStateFile(entry.name))
     .map(entry => entry.name)
     .sort((a, b) => a.localeCompare(b, 'en'));
-  if (!jsonNames.length) return undefined;
+  if (!jsonNames.length) return { definitions, diagnostics };
 
-  const matcher = buildFeatureTicketMatcher(relDir, issues);
-  const layers = [];
-  const diagnostics = [];
-  const byTicket = {};
   const scanned = jsonNames.slice(0, CUSTOM_OVERLAY_MAX_FILES);
   if (jsonNames.length > CUSTOM_OVERLAY_MAX_FILES) {
     diagnostics.push({
       layerId: 'custom',
-      file: 'overlays',
+      file: displayDir,
+      scope: safeScope,
       code: 'fileLimit',
       count: jsonNames.length - CUSTOM_OVERLAY_MAX_FILES,
       tone: 'warn',
     });
   }
 
+  const seenIds = new Map();
   for (const name of scanned) {
     const filePath = path.join(dirReal, name);
-    const logicalFile = logicalDir + '/' + name;
     let rawText;
     try {
-      rawText = await readTrustedOverlayFile(filePath, logicalFile, context, limit);
+      rawText = await readSafeOverlayFile(filePath, dirReal, limit);
     } catch (error) {
-      const fallbackId = sanitizeCustomLayerId('', name.replace(/\.json$/i, ''));
       diagnostics.push({
-        layerId: fallbackId,
+        layerId: diagnosticFallbackId(name.replace(/\.json$/i, '')),
         file: name,
-        code: error.overlayCode ?? 'read',
+        scope: safeScope,
+        code: error?.overlayCode ?? 'read',
         tone: 'warn',
       });
       continue;
     }
 
-    const parsed = parseCustomOverlayDocument(rawText, { fileName: name });
+    const parsed = parseCustomOverlayDocument(rawText, { fileName: name, scope: safeScope });
     if (!parsed.ok) {
       diagnostics.push(parsed.diagnostic);
       continue;
     }
 
-    const layer = { ...parsed.layer, source: 'project' };
-    layers.push(layer);
-    let unmatched = 0;
-    let ambiguous = 0;
-    for (const { key, entry } of parsed.entries) {
-      const resolved = matcher(key);
-      if (resolved.status === 'matched') {
-        (byTicket[resolved.path] ??= {})[layer.id] = entry;
-      } else if (resolved.status === 'ambiguous') {
-        ambiguous += 1;
-      } else {
-        unmatched += 1;
-      }
+    if (seenIds.has(parsed.layer.id)) {
+      diagnostics.push({
+        layerId: parsed.layer.id,
+        file: parsed.file,
+        conflictFile: seenIds.get(parsed.layer.id),
+        scope: safeScope,
+        code: 'duplicateId',
+        tone: 'warn',
+      });
+      continue;
     }
-    if (parsed.skippedInvalid > 0) {
-      diagnostics.push({ layerId: layer.id, file: parsed.file, code: 'skippedInvalid', count: parsed.skippedInvalid, tone: 'warn' });
-    }
-    if (ambiguous > 0) {
-      diagnostics.push({ layerId: layer.id, file: parsed.file, code: 'ambiguous', count: ambiguous, tone: 'warn' });
-    }
-    if (unmatched > 0) {
-      diagnostics.push({ layerId: layer.id, file: parsed.file, code: 'unmatched', count: unmatched, tone: 'warn' });
-    }
+    seenIds.set(parsed.layer.id, parsed.file);
+    definitions.push(parsed);
   }
 
-  if (!layers.length && !diagnostics.length) return undefined;
-  return { layers, byTicket, diagnostics };
+  return { definitions, diagnostics };
+}
+
+/**
+ * Scan user-level declarative overlay definitions under `~/.matt-deck/overlays/`.
+ * Missing directories return empty silently without creating anything on disk.
+ */
+export async function readUserCustomOverlays(userOverlaysDir, { maxBytes = CUSTOM_OVERLAY_MAX_BYTES } = {}) {
+  if (!userOverlaysDir) return { definitions: [], diagnostics: [] };
+  return readOverlayDefinitionsDir(path.resolve(userOverlaysDir), {
+    scope: 'user',
+    displayDir: '~/.matt-deck/overlays',
+    maxBytes,
+  });
+}
+
+/**
+ * Scan project-level declarative overlay definitions under
+ * `<projectRoot>/.matt-deck/overlays/`. Strictly confined to the project's
+ * real root directory: symlinks or directory junctions at `.matt-deck`,
+ * `.matt-deck/overlays`, or individual files are rejected with diagnostics.
+ * Document mount grants (`allowedLinks`) are never borrowed for overlays.
+ */
+export async function readProjectCustomOverlays(root, { maxBytes = CUSTOM_OVERLAY_MAX_BYTES, boundary = null } = {}) {
+  if (!root) return { definitions: [], diagnostics: [] };
+  let rootReal;
+  try {
+    rootReal = boundary?.realRoot ?? await fs.realpath(root);
+  } catch {
+    return { definitions: [], diagnostics: [] };
+  }
+
+  const metaDir = path.join(rootReal, OVERLAY_DIR_NAME);
+  let metaLstat;
+  try {
+    metaLstat = await fs.lstat(metaDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { definitions: [], diagnostics: [] };
+    return {
+      definitions: [],
+      diagnostics: [{ layerId: 'custom', file: OVERLAY_DIR_NAME, scope: 'project', code: 'read', tone: 'warn' }],
+    };
+  }
+  if (metaLstat.isSymbolicLink() || !metaLstat.isDirectory()) {
+    return {
+      definitions: [],
+      diagnostics: [{ layerId: 'custom', file: OVERLAY_DIR_NAME, scope: 'project', code: 'source', tone: 'warn' }],
+    };
+  }
+
+  let metaReal;
+  try {
+    metaReal = await fs.realpath(metaDir);
+  } catch {
+    return {
+      definitions: [],
+      diagnostics: [{ layerId: 'custom', file: OVERLAY_DIR_NAME, scope: 'project', code: 'read', tone: 'warn' }],
+    };
+  }
+  if (!within(rootReal, metaReal)) {
+    return {
+      definitions: [],
+      diagnostics: [{ layerId: 'custom', file: OVERLAY_DIR_NAME, scope: 'project', code: 'source', tone: 'warn' }],
+    };
+  }
+
+  return readOverlayDefinitionsDir(path.join(metaReal, OVERLAY_SUBDIR), {
+    scope: 'project',
+    rootReal,
+    displayDir: OVERLAY_DIR_NAME + '/' + OVERLAY_SUBDIR,
+    maxBytes,
+  });
+}
+
+/**
+ * Read-only scan of per-project runtime state files
+ * `<projectRoot>/.matt-deck/overlays/*.deck-state.json`. Strictly confined to
+ * the project's real root (no symlinks/junctions, never borrows allowedLinks).
+ * Corrupted, unknown-version, or untrusted files produce diagnostics and are
+ * never modified.
+ */
+export async function readProjectOverlayStates(root, { maxBytes = CUSTOM_OVERLAY_MAX_BYTES, boundary = null } = {}) {
+  const states = new Map();
+  const errors = new Map();
+  const diagnostics = [];
+  if (!root) return { states, errors, diagnostics };
+
+  let rootReal;
+  try {
+    rootReal = boundary?.realRoot ?? await fs.realpath(root);
+  } catch {
+    return { states, errors, diagnostics };
+  }
+
+  const metaDir = path.join(rootReal, OVERLAY_DIR_NAME);
+  let metaLstat;
+  try {
+    metaLstat = await fs.lstat(metaDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { states, errors, diagnostics };
+    return { states, errors, diagnostics };
+  }
+  if (metaLstat.isSymbolicLink() || !metaLstat.isDirectory()) return { states, errors, diagnostics };
+
+  let metaReal;
+  try {
+    metaReal = await fs.realpath(metaDir);
+  } catch {
+    return { states, errors, diagnostics };
+  }
+  if (!within(rootReal, metaReal)) return { states, errors, diagnostics };
+
+  const overlaysDir = path.join(metaReal, OVERLAY_SUBDIR);
+  let overlaysLstat;
+  try {
+    overlaysLstat = await fs.lstat(overlaysDir);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { states, errors, diagnostics };
+    return { states, errors, diagnostics };
+  }
+  if (overlaysLstat.isSymbolicLink() || !overlaysLstat.isDirectory()) return { states, errors, diagnostics };
+
+  let overlaysReal;
+  try {
+    overlaysReal = await fs.realpath(overlaysDir);
+  } catch {
+    return { states, errors, diagnostics };
+  }
+  if (!within(rootReal, overlaysReal)) return { states, errors, diagnostics };
+
+  let dirents;
+  try {
+    dirents = await fs.readdir(overlaysReal, { withFileTypes: true });
+  } catch {
+    return { states, errors, diagnostics };
+  }
+
+  const limit = Math.min(Number(maxBytes) || CUSTOM_OVERLAY_MAX_BYTES, CUSTOM_OVERLAY_MAX_BYTES);
+  const stateNames = dirents
+    .filter(entry => isRuntimeOverlayStateFile(entry.name))
+    .map(entry => entry.name)
+    .sort((a, b) => a.localeCompare(b, 'en'));
+
+  for (const name of stateNames) {
+    const stem = name.replace(/\.deck-state\.json$/i, '').trim().toLowerCase();
+    if (!isSafeOverlayLayerId(stem)) {
+      diagnostics.push({
+        layerId: diagnosticFallbackId(stem),
+        file: name,
+        scope: 'project',
+        code: 'stateLayerMismatch',
+        tone: 'warn',
+      });
+      continue;
+    }
+    const filePath = path.join(overlaysReal, name);
+    let rawText;
+    try {
+      rawText = await readSafeOverlayFile(filePath, overlaysReal, limit);
+    } catch (error) {
+      const code = error?.overlayCode === 'size' ? 'stateSize'
+        : error?.overlayCode === 'source' ? 'stateSource' : 'stateRead';
+      errors.set(stem, { code, file: name, tone: 'warn' });
+      diagnostics.push({ layerId: stem, file: name, scope: 'project', code, tone: 'warn' });
+      continue;
+    }
+    const parsed = parseOverlayStateDocument(rawText, { fileName: name, expectedLayerId: stem });
+    if (!parsed.ok) {
+      errors.set(stem, { code: parsed.code, file: name, tone: parsed.diagnostic.tone });
+      diagnostics.push(parsed.diagnostic);
+      continue;
+    }
+    states.set(parsed.layerId, parsed);
+  }
+
+  return { states, errors, diagnostics };
 }
 
 export function isSafeProjectOverlayId(projectId) {
@@ -537,130 +985,21 @@ export function isSafeProjectOverlayId(projectId) {
   return !/[\\/\0:*?"<>|]/.test(id) && !id.includes('..');
 }
 
-/**
- * Scan workbench-local custom overlays stored under `<localOverlaysDir>/<projectId>/*.json`.
- * Never follows symlinks and never escapes `localOverlaysDir`.
- */
-export async function readLocalCustomOverlays(localOverlaysDir, projectId, features, { maxBytes = CUSTOM_OVERLAY_MAX_BYTES } = {}) {
-  if (!localOverlaysDir || !isSafeProjectOverlayId(projectId)) return null;
-  const limit = Math.min(Number(maxBytes) || CUSTOM_OVERLAY_MAX_BYTES, CUSTOM_OVERLAY_MAX_BYTES);
-  let baseReal;
-  try {
-    const baseLstat = await fs.lstat(localOverlaysDir);
-    if (baseLstat.isSymbolicLink() || !baseLstat.isDirectory()) return null;
-    baseReal = await fs.realpath(localOverlaysDir);
-  } catch {
-    return null;
-  }
-
-  const projectDir = path.join(baseReal, projectId);
-  let dirLstat;
-  try {
-    dirLstat = await fs.lstat(projectDir);
-  } catch {
-    return null;
-  }
-  if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) return null;
-  const dirReal = await fs.realpath(projectDir);
-  if (!within(baseReal, dirReal)) return null;
-
-  let dirents;
-  try {
-    dirents = await fs.readdir(dirReal, { withFileTypes: true });
-  } catch {
-    return null;
-  }
-  const jsonNames = dirents
-    .filter(entry => /\.json$/i.test(entry.name))
-    .map(entry => entry.name)
-    .sort((a, b) => a.localeCompare(b, 'en'));
-  if (!jsonNames.length) return null;
-
-  const matcher = buildProjectTicketMatcher(features);
-  const layers = [];
-  const diagnostics = [];
-  const byTicket = {};
-  const scanned = jsonNames.slice(0, CUSTOM_OVERLAY_MAX_FILES);
-  if (jsonNames.length > CUSTOM_OVERLAY_MAX_FILES) {
-    diagnostics.push({
-      layerId: 'custom',
-      file: 'overlays',
-      code: 'fileLimit',
-      count: jsonNames.length - CUSTOM_OVERLAY_MAX_FILES,
-      tone: 'warn',
-    });
-  }
-
-  for (const name of scanned) {
-    const filePath = path.join(dirReal, name);
-    let rawText;
-    try {
-      const lstat = await fs.lstat(filePath);
-      if (lstat.isSymbolicLink() || !lstat.isFile()) {
-        throw Object.assign(new Error('untrusted'), { overlayCode: 'source' });
-      }
-      if (lstat.size > limit) {
-        throw Object.assign(new Error('oversize'), { overlayCode: 'size' });
-      }
-      const real = await fs.realpath(filePath);
-      if (!within(dirReal, real)) {
-        throw Object.assign(new Error('outside'), { overlayCode: 'source' });
-      }
-      rawText = await fs.readFile(real, 'utf8');
-    } catch (error) {
-      const fallbackId = sanitizeCustomLayerId('', name.replace(/\.json$/i, ''));
-      diagnostics.push({
-        layerId: fallbackId,
-        file: name,
-        code: error.overlayCode ?? 'read',
-        tone: 'warn',
-      });
-      continue;
-    }
-
-    const parsed = parseCustomOverlayDocument(rawText, { fileName: name });
-    if (!parsed.ok) {
-      diagnostics.push(parsed.diagnostic);
-      continue;
-    }
-
-    const layer = { ...parsed.layer, source: 'local' };
-    layers.push(layer);
-    let unmatched = 0;
-    let ambiguous = 0;
-    for (const { key, entry } of parsed.entries) {
-      const resolved = matcher(key);
-      if (resolved.status === 'matched') {
-        (byTicket[resolved.path] ??= {})[layer.id] = entry;
-      } else if (resolved.status === 'ambiguous') {
-        ambiguous += 1;
-      } else {
-        unmatched += 1;
-      }
-    }
-    if (parsed.skippedInvalid > 0) {
-      diagnostics.push({ layerId: layer.id, file: parsed.file, code: 'skippedInvalid', count: parsed.skippedInvalid, tone: 'warn' });
-    }
-    if (ambiguous > 0) {
-      diagnostics.push({ layerId: layer.id, file: parsed.file, code: 'ambiguous', count: ambiguous, tone: 'warn' });
-    }
-    if (unmatched > 0) {
-      diagnostics.push({ layerId: layer.id, file: parsed.file, code: 'unmatched', count: unmatched, tone: 'warn' });
-    }
-  }
-
-  if (!layers.length && !diagnostics.length) return null;
-  return { layers, byTicket, diagnostics };
-}
-
 function formatCustomOverlayDiagnostic(item, locale = 'zh-CN') {
   if (!isRecord(item) || !item.code) return null;
   const file = sanitizeOverlayText(item.file ?? 'overlay.json', { maxLength: 80 }) || 'overlay.json';
+  const conflictFile = sanitizeOverlayText(item.conflictFile ?? '', { maxLength: 80 });
+  const scopeLabel = item.scope === 'user'
+    ? t('overlays.sourceUser', undefined, locale)
+    : t('overlays.sourceProject', undefined, locale);
   const count = Number(item.count ?? 0);
   const keyMap = {
     json: 'overlays.customDiagnostics.json',
     object: 'overlays.customDiagnostics.object',
     version: 'overlays.customDiagnostics.version',
+    invalidId: 'overlays.customDiagnostics.invalidId',
+    invalidField: 'overlays.customDiagnostics.invalidField',
+    duplicateId: 'overlays.customDiagnostics.duplicateId',
     tickets: 'overlays.customDiagnostics.tickets',
     size: 'overlays.customDiagnostics.size',
     source: 'overlays.customDiagnostics.source',
@@ -669,12 +1008,26 @@ function formatCustomOverlayDiagnostic(item, locale = 'zh-CN') {
     skippedInvalid: 'overlays.customDiagnostics.skippedInvalid',
     unmatched: 'overlays.customDiagnostics.unmatched',
     ambiguous: 'overlays.customDiagnostics.ambiguous',
+    stateJson: 'overlays.customDiagnostics.stateJson',
+    stateObject: 'overlays.customDiagnostics.stateObject',
+    stateVersion: 'overlays.customDiagnostics.stateVersion',
+    stateLayerMismatch: 'overlays.customDiagnostics.stateLayerMismatch',
+    stateTickets: 'overlays.customDiagnostics.stateTickets',
+    stateSize: 'overlays.customDiagnostics.stateSize',
+    stateSource: 'overlays.customDiagnostics.stateSource',
+    stateRead: 'overlays.customDiagnostics.stateRead',
   };
   const key = keyMap[item.code] ?? 'overlays.customDiagnostics.read';
   return sanitizeOverlayDiagnostic({
     layerId: item.layerId || 'custom',
     tone: item.tone || 'warn',
-    text: t(key, { file, count }, locale),
+    text: t(key, {
+      scope: scopeLabel,
+      file,
+      conflictFile,
+      layerId: sanitizeOverlayText(item.layerId ?? '', { maxLength: 64 }),
+      count,
+    }, locale),
   });
 }
 
@@ -683,39 +1036,6 @@ function compactIsoTimestamp(raw) {
   if (!clean) return '';
   const match = clean.match(/^(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2})/);
   return match ? `${match[1]} ${match[2]}` : clean;
-}
-
-/**
- * Project a ticket's local work state record into the declarative overlay slot
- * structure. Covers all open ticket kinds (implementation and exploration) and
- * omits settled tickets.
- */
-export function buildInProgressOverlay(issue, locale = 'zh-CN', workStates = null) {
-  if (!issue?.inProgress || issue.complete || issue.cancelled) return null;
-  const resolved = resolveWorkState(issue.inProgress.state, workStates, issue.inProgress, locale);
-  const label = resolved.label;
-  const tone = resolved.tone;
-  const note = sanitizeOverlayText(issue.inProgress.note ?? '', { maxLength: TICKET_NOTE_MAX_LENGTH });
-  const updatedAt = sanitizeOverlayText(issue.inProgress.updatedAt ?? '', { maxLength: 64 });
-  const tooltipLines = [];
-  if (note) tooltipLines.push(note);
-  const compactTime = compactIsoTimestamp(updatedAt);
-  if (compactTime) tooltipLines.push(t('ticketInProgress.updatedAt', { time: compactTime }, locale));
-  return sanitizeOverlayEntry({
-    active: { label, tone, ...(note ? { tooltip: note } : {}) },
-    tooltipLines,
-    dockInteractive: {
-      kind: 'in-progress',
-      active: true,
-      stateId: resolved.id,
-      ...(resolved.deleted ? { deleted: true } : {}),
-      label,
-      tone,
-      note,
-      updatedAt,
-      maxLength: TICKET_NOTE_MAX_LENGTH,
-    },
-  });
 }
 
 /**
@@ -813,124 +1133,185 @@ export function buildAssessmentOverlay(issue, featureAssessment, locale = 'zh-CN
   });
 }
 
-function isDefaultSingleWorkState(workStates) {
-  return !Array.isArray(workStates)
-    || (workStates.length === 1 && workStates[0]?.id === TICKET_IN_PROGRESS);
-}
-
 /**
- * Attach the unified declarative overlay catalog (`project.overlayLayers`),
- * feature/project diagnostics (`feature.overlayDiagnostics`,
- * `project.overlayDiagnostics`) and per-ticket overlay slot records
- * (`issue.overlays`) onto scanned project snapshots in place.
+ * Resolve two-tier definitions for a single project (project-level overrides
+ * user-level as whole definitions before matching project-relative ticket
+ * paths) and project them together with companion `assessment.json` records
+ * onto scanned project snapshots in place.
  */
-export function attachUnifiedTicketOverlays(projects, { locale = 'zh-CN', workStates = null, localOverlaysByProject = null } = {}) {
-  const workLayerLabel = isDefaultSingleWorkState(workStates)
-    ? t('overlays.layers.inProgress', undefined, locale)
-    : t('overlays.layers.workStates', undefined, locale);
+export function attachUnifiedTicketOverlays(projects, { locale = 'zh-CN', userOverlays = null, projectOverlaysByProject = null } = {}) {
+  const userDiags = Array.isArray(userOverlays?.diagnostics) ? userOverlays.diagnostics : [];
 
   for (const project of projects ?? []) {
     if (!project || project.error) continue;
     const features = Array.isArray(project.features) ? project.features : [];
     const hasAssessment = features.some(feature => Boolean(feature?.assessment));
-    const localCustom = localOverlaysByProject instanceof Map
-      ? localOverlaysByProject.get(project.id)
-      : (isRecord(localOverlaysByProject) ? localOverlaysByProject[project.id] : null);
+    const projectCustom = projectOverlaysByProject instanceof Map
+      ? projectOverlaysByProject.get(project.id)
+      : (isRecord(projectOverlaysByProject) ? projectOverlaysByProject[project.id] : project.customOverlays);
+    const projectDiags = Array.isArray(projectCustom?.diagnostics) ? projectCustom.diagnostics : [];
+    const overlayStates = project.overlayStates;
+    const stateMap = overlayStates?.states instanceof Map ? overlayStates.states : new Map();
+    const stateErrors = overlayStates?.errors instanceof Map ? overlayStates.errors : new Map();
+    const stateDiags = Array.isArray(overlayStates?.diagnostics) ? overlayStates.diagnostics : [];
 
-    const layers = [
-      sanitizeOverlayLayer({
-        id: OVERLAY_LAYER_IN_PROGRESS,
-        label: workLayerLabel,
-        defaultEnabled: true,
-        kind: 'local-interactive',
-      }),
-    ];
+    // 1. Select complete winning definitions: user-level first, then
+    //    project-level replaces any matching layer id wholesale (no merging).
+    const winners = resolveWinningDefinitions(userOverlays, projectCustom);
+
+    const layers = [];
     if (hasAssessment) {
       layers.push(sanitizeOverlayLayer({
         id: OVERLAY_LAYER_ASSESSMENT,
         label: t('overlays.layers.assessment', undefined, locale),
         defaultEnabled: true,
         kind: 'companion-readonly',
+        source: 'builtin',
       }));
     }
-
-    // Collect custom layers from both feature-level `overlays/*.json` and
-    // workbench-local `<dataDir>/overlays/<projectId>/*.json`.
-    const customLayerMap = new Map();
-    const registerCustomLayer = layer => {
-      const clean = sanitizeOverlayLayer(layer);
-      if (!clean || clean.id === OVERLAY_LAYER_IN_PROGRESS || clean.id === OVERLAY_LAYER_ASSESSMENT) return;
-      const existing = customLayerMap.get(clean.id);
-      if (!existing) {
-        customLayerMap.set(clean.id, clean);
-        return;
-      }
-      if (existing.source && clean.source && existing.source !== clean.source) {
-        existing.source = 'both';
-      }
-    };
-
-    for (const feature of features) {
-      for (const layer of feature?.customOverlays?.layers ?? []) registerCustomLayer(layer);
+    for (const def of winners.values()) {
+      const layerId = def.layer.id;
+      const isInteractive = Boolean(def.layer.interactive);
+      const stateErr = def.uncertain ? { code: 'source' } : (isInteractive ? stateErrors.get(layerId) : null);
+      const hasStateFile = isInteractive ? (stateMap.has(layerId) || Boolean(stateErr)) : undefined;
+      layers.push(sanitizeOverlayLayer({
+        ...def.layer,
+        source: def.scope,
+        ...(isInteractive ? {
+          stateFileExists: hasStateFile,
+          stateRelPath: OVERLAY_DIR_NAME + '/' + OVERLAY_SUBDIR + '/' + layerId + OVERLAY_RUNTIME_STATE_SUFFIX,
+          ...(stateErr ? { stateError: stateErr.code } : {}),
+        } : {}),
+      }));
     }
-    for (const layer of localCustom?.layers ?? []) registerCustomLayer(layer);
-    for (const layer of customLayerMap.values()) layers.push(layer);
     project.overlayLayers = layers.filter(Boolean);
 
-    const projectDiagnostics = [];
-    for (const rawDiag of localCustom?.diagnostics ?? []) {
-      const formatted = formatCustomOverlayDiagnostic(rawDiag, locale);
-      if (formatted) projectDiagnostics.push(formatted);
+    // 2. Match winning definitions strictly by project-relative ticket path.
+    const matcher = buildProjectRelativeTicketMatcher(features);
+    const customByTicket = new Map();
+    const activeInteractiveStateDiags = stateDiags.filter(diag => Boolean(winners.get(diag.layerId)?.layer?.interactive));
+    const rawDiagnostics = [...userDiags, ...projectDiags, ...activeInteractiveStateDiags];
+
+    for (const def of winners.values()) {
+      let unmatched = 0;
+      for (const { key, entry } of def.entries ?? []) {
+        const resolved = matcher(key);
+        if (resolved.status !== 'matched') {
+          unmatched += 1;
+          continue;
+        }
+        let slotMap = customByTicket.get(resolved.path);
+        if (!slotMap) {
+          slotMap = {};
+          customByTicket.set(resolved.path, slotMap);
+        }
+        slotMap[def.layer.id] = entry;
+      }
+      if (def.skippedInvalid > 0) {
+        rawDiagnostics.push({
+          layerId: def.layer.id,
+          file: def.file,
+          scope: def.scope,
+          code: 'skippedInvalid',
+          count: def.skippedInvalid,
+          tone: 'warn',
+        });
+      }
+      if (unmatched > 0) {
+        rawDiagnostics.push({
+          layerId: def.layer.id,
+          file: def.file,
+          scope: def.scope,
+          code: 'unmatched',
+          count: unmatched,
+          tone: 'warn',
+        });
+      }
     }
-    if (projectDiagnostics.length) project.overlayDiagnostics = projectDiagnostics;
+
+    const formattedProjectDiags = [];
+    for (const rawDiag of rawDiagnostics) {
+      const formatted = formatCustomOverlayDiagnostic(rawDiag, locale);
+      if (formatted) formattedProjectDiags.push(formatted);
+    }
+    if (formattedProjectDiags.length) project.overlayDiagnostics = formattedProjectDiags;
     else delete project.overlayDiagnostics;
 
     for (const feature of features) {
       const diagnostics = [];
       const assessmentDiagnostic = buildAssessmentDiagnostic(feature.assessment, locale);
       if (assessmentDiagnostic) diagnostics.push(assessmentDiagnostic);
-      for (const rawDiag of feature?.customOverlays?.diagnostics ?? []) {
-        const formatted = formatCustomOverlayDiagnostic(rawDiag, locale);
-        if (formatted) diagnostics.push(formatted);
-      }
       if (diagnostics.length) feature.overlayDiagnostics = diagnostics;
       else delete feature.overlayDiagnostics;
 
-      const featureTicketCustom = feature?.customOverlays?.byTicket ?? {};
-      const localTicketCustom = localCustom?.byTicket ?? {};
-
       for (const issue of feature.issues ?? []) {
         const overlays = {};
-        const inProgress = buildInProgressOverlay(issue, locale, workStates);
-        if (inProgress) overlays[OVERLAY_LAYER_IN_PROGRESS] = inProgress;
         const assessment = buildAssessmentOverlay(issue, feature.assessment, locale);
         if (assessment) overlays[OVERLAY_LAYER_ASSESSMENT] = assessment;
 
-        // Apply workbench-local custom overlays first, then let project-level
-        // feature overlays override the same layerId on the same ticket.
-        const localEntries = localTicketCustom[issue.path];
-        if (isRecord(localEntries)) {
-          for (const [layerId, entry] of Object.entries(localEntries)) {
-            if (layerId === OVERLAY_LAYER_IN_PROGRESS || layerId === OVERLAY_LAYER_ASSESSMENT) continue;
-            overlays[layerId] = entry;
+        const customEntries = customByTicket.get(issue.path);
+        if (customEntries) {
+          for (const [layerId, entry] of Object.entries(customEntries)) {
+            if (layerId === OVERLAY_LAYER_ASSESSMENT) continue;
+            overlays[layerId] = { ...entry };
           }
         }
-        const featureEntries = featureTicketCustom[issue.path];
-        if (isRecord(featureEntries)) {
-          for (const [layerId, entry] of Object.entries(featureEntries)) {
-            if (layerId === OVERLAY_LAYER_IN_PROGRESS || layerId === OVERLAY_LAYER_ASSESSMENT) continue;
-            overlays[layerId] = entry;
+
+        // 3. Project per-project interactive runtime state onto winning layers,
+        //    preserving structured source data for dock & multi-layer layout.
+        const issueKey = ticketPathKey(issue.path);
+        for (const def of winners.values()) {
+          const schema = def.layer.interactive;
+          if (!schema) continue;
+          const layerId = def.layer.id;
+          const layerState = stateMap.get(layerId);
+          const rec = layerState?.tickets?.get(issueKey);
+          if (!rec || !rec.selected?.length) continue;
+          const optionMap = new Map(schema.options.map(opt => [opt.id, opt]));
+          const items = rec.selected.map(optId => {
+            const declared = optionMap.get(optId);
+            if (declared) {
+              return { id: declared.id, label: declared.label, tone: declared.tone, removed: false };
+            }
+            const snap = rec.optionSnapshots?.[optId];
+            return {
+              id: optId,
+              label: snap?.label || optId,
+              tone: 'neutral',
+              removed: true,
+            };
+          });
+          const interactiveState = {
+            selected: [...rec.selected],
+            items,
+            note: rec.note || '',
+            updatedAt: rec.updatedAt || '',
+            recordVersion: computeOverlayRecordVersion(rec),
+            multiOnSingle: schema.selection === 'single' && rec.selected.length > 1,
+          };
+          const existing = overlays[layerId] ? { ...overlays[layerId] } : {};
+          const existingBadges = Array.isArray(existing.badges) ? [...existing.badges] : [];
+          for (const item of items) {
+            existingBadges.push({ label: item.label, tone: item.tone });
           }
+          if (existingBadges.length) existing.badges = existingBadges;
+          if (interactiveState.note) {
+            const lines = Array.isArray(existing.tooltipLines) ? [...existing.tooltipLines] : [];
+            if (!lines.includes(interactiveState.note)) lines.push(interactiveState.note);
+            existing.tooltipLines = lines;
+          }
+          existing.interactive = interactiveState;
+          overlays[layerId] = existing;
         }
 
         if (Object.keys(overlays).length) issue.overlays = overlays;
         else delete issue.overlays;
       }
-
-      // Remove raw scan payload so `/api/deck` stays clean and only exposes the
-      // unified declarative overlay contract.
       delete feature.customOverlays;
     }
+
+    delete project.customOverlays;
+    delete project.overlayStates;
   }
   return projects;
 }

@@ -571,3 +571,29 @@ export async function renderMarkdown(content, context = {}, locale, options = {}
 export function renderPlainText(content) {
   return '<pre class="plain-text"><code>' + escapeHtml(content) + '</code></pre>';
 }
+
+/**
+ * Render a JSON document view. Valid JSON is pretty-printed and highlighted
+ * with the registered `json` language; malformed JSON keeps the original text
+ * (still highlighted) so nothing hides a broken file. The shared `.code-block`
+ * shell reuses the fenced-code markup (language label + copy button) and its
+ * existing styles, including the copy handler wired to `data-copy-code`.
+ */
+export function renderJsonDocument(content, locale) {
+  const text = String(content ?? '').replace(/^\uFEFF/, '');
+  let pretty = null;
+  try {
+    pretty = JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    pretty = null;
+  }
+  const langLabel = escapeHtml('JSON');
+  const copyLabel = escapeHtml(t('backend.codeCopy', undefined, locale));
+  return '<div class="code-block"><div class="code-block-bar"><span class="code-lang">'
+    + langLabel
+    + '</span><button type="button" class="code-copy" data-copy-code="true">'
+    + copyLabel
+    + '</button></div><pre class="hljs"><code class="language-json">'
+    + highlightCode(pretty ?? text, 'json')
+    + '</code></pre></div>\n';
+}

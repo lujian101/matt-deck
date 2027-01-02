@@ -11,6 +11,7 @@ import {
   inferDocKind,
   joinAbsPath,
   normalizeRelPath,
+  parentAbsDirectory,
   toProjectRelativeDir,
 } from '../public/context-menu.mjs';
 import { projectPage } from '../public/app.js';
@@ -148,6 +149,7 @@ describe('context-menu path and command helpers', () => {
     const webProjectItems = buildProjectMenuItems(project, { isDesktop: false });
     assert.equal(webProjectItems.some(i => i.action === 'open-folder' || i.action === 'open-terminal'), false);
     assert.equal(webProjectItems.some(i => i.action === 'copy' && i.payload === 'C:/Projects/demo'), true);
+    assert.equal(webProjectItems.some(i => i.action === 'project-settings' && i.label === '项目设置'), true);
     assert.equal(webProjectItems.some(i => i.action === 'remove-project' && i.danger), true);
 
     const desktopProjectItems = buildProjectMenuItems(project, { isDesktop: true });
@@ -176,8 +178,20 @@ describe('context-menu path and command helpers', () => {
       kind: 'spec',
       isDesktop: true,
     });
+    assert.equal(desktopDocItems.some(i => i.action === 'open-folder' && i.payload === 'C:/Projects/demo/.scratch/demo'), true);
     assert.equal(desktopDocItems.some(i => i.action === 'reveal-file' && i.payload === 'C:/Projects/demo/.scratch/demo/spec.md'), true);
     assert.equal(desktopDocItems.some(i => i.action === 'open-file' && i.payload === 'C:/Projects/demo/.scratch/demo/spec.md'), true);
+  });
+
+  it('resolves the parent directory of absolute paths for the containing-folder action', () => {
+    assert.equal(parentAbsDirectory('C:/Projects/demo/.scratch/demo/spec.md'), 'C:/Projects/demo/.scratch/demo');
+    assert.equal(parentAbsDirectory('D:/proj/readme.md'), 'D:/proj');
+    assert.equal(parentAbsDirectory('/home/user/proj/docs/note.md'), '/home/user/proj/docs');
+    assert.equal(parentAbsDirectory('//server/share/doc.md'), '//server/share');
+    assert.equal(parentAbsDirectory('D:/'), null, 'a bare mount root has no parent');
+    assert.equal(parentAbsDirectory('/'), null);
+    assert.equal(parentAbsDirectory('relative/path.md'), null);
+    assert.equal(parentAbsDirectory(''), null);
   });
 
   it('clamps context-menu coordinates within viewport margins', () => {
@@ -279,7 +293,7 @@ describe('context-menu English locale', () => {
     const project = { id: 'p1', name: 'Demo', root: 'D:/Projects/demo' };
     const projectItems = buildProjectMenuItems(project, { isDesktop: true });
     assert.deepEqual(projectItems.filter(i => i.label).map(i => i.label), [
-      'Open containing folder', 'Open terminal', 'Copy project path', 'Refresh project', 'Manage registration', 'Remove registration',
+      'Open containing folder', 'Open terminal', 'Copy project path', 'Refresh project', 'Project settings', 'Manage registration', 'Remove registration',
     ]);
     const docItems = buildDocMenuItems({ project, relPath: '.scratch/demo/spec.md', kind: 'spec', hasCheckPrompt: true, isDesktop: true });
     const labels = docItems.filter(i => i.label && i.type !== 'path').map(i => i.label);
@@ -342,71 +356,32 @@ describe('project ordering menu items', () => {
   });
 });
 
-describe('ticket in-progress menu items', () => {
+describe('ticket context menu keeps native actions without legacy in-progress items', () => {
   const project = { id: 'p3', name: '丙项目', root: 'D:/Projects/p3' };
   const rel = '.scratch/demo/issues/01-first.md';
-  const marked = { state: 'in-progress', note: 'ZCode 会话', updatedAt: '2026-12-26T04:00:00.000Z', source: 'manual' };
-  const workItems = (issue, options = {}) => buildDocMenuItems({ project, relPath: rel, kind: 'issue', issue, ...options })
-    .filter(item => String(item.action ?? '').startsWith('ticket-work-'));
 
-  it('offers marking an open ticket, and editing the note or clearing a marked one, for implementation and exploration tickets alike', () => {
-    const target = { projectId: 'p3', path: rel };
-    for (const kind of ['implementation', 'exploration']) {
-      assert.deepEqual(workItems({ kind }).map(item => [item.id, item.label, item.action, item.payload]), [
-        ['ticket-work-set', '标记为开发中', 'ticket-work-set', target],
-      ]);
-      assert.deepEqual(workItems({ kind, inProgress: marked }).map(item => [item.id, item.label, item.action, item.payload]), [
-        ['ticket-work-note', '编辑开发备注', 'ticket-work-note', target],
-        ['ticket-work-clear', '取消开发中', 'ticket-work-clear', target],
-      ]);
-      // A ticket waiting for human acceptance is still open: it keeps the toggle.
-      const waiting = { kind, status: 'awaiting-human-acceptance', acceptance: true, requiresHumanAcceptance: true };
-      assert.deepEqual(workItems(waiting).map(item => item.action), ['ticket-work-set']);
-      assert.deepEqual(workItems({ ...waiting, inProgress: marked }).map(item => item.action), ['ticket-work-note', 'ticket-work-clear']);
-    }
-  });
-
-  it('offers neither item on settled tickets, on other documents or without a ticket record', () => {
-    assert.deepEqual(workItems({ complete: true }), []);
-    assert.deepEqual(workItems({ cancelled: true }), []);
-    assert.deepEqual(workItems({ complete: true, inProgress: marked }), []);
-    assert.deepEqual(workItems(null), []);
-    const issue = { complete: false, cancelled: false };
-    for (const doc of [
-      { relPath: '.scratch/demo/spec.md', kind: 'spec' },
-      { relPath: '.scratch/demo/map.md', kind: 'map' },
-      { relPath: '.agentic-dev/bugs/BUG-1.md', kind: 'bug' },
-      { relPath: 'README.md' },
+  it('offers no dedicated ticket-work menu items on open, settled, or other documents', () => {
+    const marked = { state: 'in-progress', note: 'ZCode 会话', updatedAt: '2026-12-26T04:00:00.000Z', source: 'manual' };
+    for (const issue of [
+      { kind: 'implementation' },
+      { kind: 'exploration', inProgress: marked },
+      { complete: true, inProgress: marked },
+      { cancelled: true },
+      null,
     ]) {
-      assert.deepEqual(
-        buildDocMenuItems({ project, issue, ...doc }).filter(item => String(item.action ?? '').startsWith('ticket-work-')),
-        [],
-        doc.relPath,
-      );
+      const workItems = buildDocMenuItems({ project, relPath: rel, kind: 'issue', issue })
+        .filter(item => String(item.action ?? '').startsWith('ticket-work-'));
+      assert.deepEqual(workItems, []);
     }
   });
 
-  it('places the toggle in its own group after the skill commands with registered icons, in both languages', () => {
-    const open = { complete: false, cancelled: false };
-    const items = buildDocMenuItems({ project, relPath: rel, kind: 'issue', issue: open, hasCheckPrompt: true, isDesktop: true });
+  it('keeps native skill, check, path, and desktop actions with registered icons', () => {
+    const items = buildDocMenuItems({ project, relPath: rel, kind: 'issue', hasCheckPrompt: true, isDesktop: true });
     assert.deepEqual(items.map(item => item.id ?? item.type), [
-      'path', 'copy-rel', 'copy-abs', 'separator', 'cmd-implement', 'copy-check', 'separator', 'ticket-work-set', 'separator', 'reveal-file', 'open-file',
+      'path', 'copy-rel', 'copy-abs', 'separator', 'cmd-implement', 'copy-check', 'separator', 'open-folder', 'reveal-file', 'open-file',
     ]);
-    const web = buildDocMenuItems({ project, relPath: rel, kind: 'issue', issue: { ...open, inProgress: marked } });
-    assert.deepEqual(web.slice(-2).map(item => item.action), ['ticket-work-note', 'ticket-work-clear'], 'a marked ticket offers the note editor before the clearing');
-    assert.equal(web.at(-1).action, 'ticket-work-clear', 'the group also ends the menu when no desktop actions follow');
-    for (const item of [...items, ...web]) {
+    for (const item of items) {
       if (item.icon) assert.equal(hasIcon(item.icon), true, item.id + ' uses a registered icon');
-    }
-
-    const previous = getLocale();
-    try {
-      setLocale('en');
-      assert.deepEqual(workItems(open).map(item => item.label), ['Mark as in progress']);
-      assert.deepEqual(workItems({ ...open, inProgress: marked }).map(item => item.label), ['Edit work note', 'Clear in progress']);
-      assert.equal(t('ticketInProgress.badge', undefined, 'en'), 'In progress');
-    } finally {
-      setLocale(previous);
     }
   });
 });

@@ -87,12 +87,8 @@ function assertCompleteCatalog(catalog, { english = false } = {}) {
   assert.equal(catalog.inbox.length, 1, 'one inbox record');
   assert.equal(catalog.bugs.length, 1, 'one bug record');
   assert.equal(catalog.bugs[0].status, 'open');
-  assert.equal(catalog.taskBoard?.recognized, true, 'the task board layout is recognised');
-  assert.equal(catalog.taskBoard.rows.length, 2);
-  assert.deepEqual(catalog.taskBoard.rows.map(row => row.status), ['in-progress', 'paused']);
-  assert.deepEqual(catalog.taskBoard.rows.map(row => row.module), ['books', 'discovery']);
-  assert.equal(catalog.progressFiles?.length, 2, 'both task rows link to existing progress files');
-  assert.ok(catalog.taskBoard.rows.every(row => row.progress && !row.progress.missing && row.progress.next), 'each task row resolves progress metadata and next step');
+  assert.equal('taskBoard' in catalog, false, 'no task board file is generated or parsed');
+  assert.equal('progressFiles' in catalog, false, 'no progress files are generated or tracked');
   assert.equal(catalog.knowledge?.tickets.length, 1, 'research ticket surfaces in knowledge');
   assert.equal(catalog.knowledge?.knowledgeCount, 1, 'knowledge document surfaces in knowledge');
 }
@@ -167,6 +163,37 @@ describe('demo project materialization', () => {
     assert.match(await fs.readFile(path.join(demoRoot, 'GLOSSARY.md'), 'utf8'), /# 通用语言表/, 'missing files are restored');
   });
 
+  it('prunes retired task/progress files recorded by an older manifest without touching user notes', async () => {
+    const root = await makeTempDir();
+    const demoRoot = path.join(root, 'demo-project');
+    await materializeDemoProject(demoRoot, { locale: 'zh-CN' });
+    const manifestPath = path.join(demoRoot, '.matt-deck-demo.json');
+    const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+    const retired = [
+      '.agentic-dev/tasks/_taskboard.md',
+      '.agentic-dev/tasks/reading-list/progress.md',
+      '.agentic-dev/tasks/library-search/progress.md',
+    ];
+    for (const relative of retired) {
+      const abs = path.join(demoRoot, relative);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, '# old template file\n', 'utf8');
+    }
+    await fs.writeFile(manifestPath, JSON.stringify({ ...manifest, files: [...manifest.files, ...retired] }), 'utf8');
+    const specFile = path.join(demoRoot, '.scratch', 'reading-list', 'spec.md');
+    await fs.writeFile(specFile, '# 本地修改\n', 'utf8');
+    const userNote = path.join(demoRoot, '.agentic-dev', 'notes', 'my-own.md');
+    await fs.mkdir(path.dirname(userNote), { recursive: true });
+    await fs.writeFile(userNote, '# 用户自己的笔记\n', 'utf8');
+
+    await materializeDemoProject(demoRoot, { locale: 'zh-CN' });
+    for (const relative of retired) {
+      await assert.rejects(() => fs.access(path.join(demoRoot, relative)), 'retired demo task file is removed');
+    }
+    assert.equal(await fs.readFile(userNote, 'utf8'), '# 用户自己的笔记\n', 'user-created files are never removed');
+    assert.equal(await fs.readFile(specFile, 'utf8'), '# 本地修改\n', 'existing user edits stay untouched');
+  });
+
   it('regenerates cleanly when switching locales without leaving old-language residue', async () => {
     const root = await makeTempDir();
     const demoRoot = path.join(root, 'demo-project');
@@ -187,7 +214,7 @@ describe('demo project materialization', () => {
     setLocale('zh-CN');
     await materializeDemoProject(demoRoot);
     const kept = await projectCatalog({ id: 'demo', name: 'Sample Project', root: demoRoot });
-    assert.equal(kept.taskBoard.rows[0].title, 'Personal reading list', 'manifest locale is reused when no explicit locale is given');
+    assert.equal(kept.features.find(item => item.spec)?.spec.name, 'Personal reading list', 'manifest locale is reused when no explicit locale is given');
   });
 });
 
@@ -230,7 +257,8 @@ describe('POST /api/projects/demo', () => {
     assert.ok(project.features.some(feature => feature.map), 'the deck payload exposes the demo map');
     assert.ok(project.adrs.length > 0, 'the deck payload exposes the demo decisions');
     assert.ok(project.glossaryFiles.length > 0, 'the deck payload exposes the demo glossary');
-    assert.ok(project.taskBoard, 'the deck payload exposes the demo task progress');
+    assert.equal('taskBoard' in project, false, 'the deck payload has no task board');
+    assert.ok(project.knowledge, 'the deck payload exposes the demo knowledge');
   });
 
   it('honors body locale over Accept-Language, Accept-Language lists, and defaults to English without hints', async () => {

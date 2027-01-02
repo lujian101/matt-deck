@@ -351,17 +351,17 @@ describe('authorized directory links: project registration', () => {
     assert.deepEqual(project.allowedLinks, ['Docs'], 'the first spelling is kept');
   }));
 
-  it('validates custom directories and documents against the effective registration', async () => withLinkedProject(async ({ root }) => {
+  it('validates documents and tracker roots against the effective registration and ignores legacy dirs', async () => withLinkedProject(async ({ root }) => {
     const base = { name: '挂载项目', root };
     await assert.rejects(() => save(fresh(), { ...base, documents: ['docs/x.md'] }), outsideError, 'unregistered');
     await assert.rejects(() => save(fresh(), { ...base, allowedLinks: ['docs'], documents: ['other/x.md'] }), outsideError, 'a sibling link is not the registered mount');
     assert.deepEqual((await save(fresh(), { ...base, allowedLinks: ['docs'], documents: ['docs/x.md'] })).documents, ['docs/x.md']);
 
     await assert.rejects(() => save(fresh(), { ...base, trackerRoots: ['.scratch'] }), outsideError);
-    await assert.rejects(() => save(fresh(), { ...base, allowedLinks: ['docs'], dirs: { inbox: '.scratch/feat' } }), outsideError);
     const project = await save(fresh(), { ...base, allowedLinks: ['docs', '.scratch'], trackerRoots: ['.scratch'] });
     assert.deepEqual(project.trackerRoots, ['.scratch'], 'the registration named in the same request applies to the other fields');
-    assert.equal((await save(fresh(), { ...base, allowedLinks: ['docs'], dirs: { inbox: 'docs/agents' } })).dirs.inbox, 'docs/agents');
+    const withLegacyDirs = await save(fresh(), { ...base, allowedLinks: ['docs'], dirs: { inbox: 'docs/agents' } });
+    assert.equal('dirs' in withLegacyDirs, false, 'retired per-project dirs payloads are never persisted');
   }));
 
   it('keeps the registered documents when an edit does not mention them', async () => withLinkedProject(async ({ root }) => {

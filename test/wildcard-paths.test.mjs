@@ -56,6 +56,18 @@ describe('single-segment wildcard path normalization', () => {
     }
     assert.throws(() => normalizeWildcardPattern('*/notes/guide.txt', { kind: 'file' }), error => error.code === 'E_PATTERN_INVALID');
   });
+
+  it('normalizes file wildcards with in-segment * and rejects ** or non-Markdown targets', () => {
+    assert.equal(normalizeWildcardPattern('.agentic-dev/drafts/*.md', { kind: 'file' }), '.agentic-dev/drafts/*.md');
+    assert.equal(normalizeWildcardPattern('./drafts/draft-*.MD/', { kind: 'file' }), 'drafts/draft-*.MD');
+    assert.equal(normalizeWildcardPattern('*/notes/*.md', { kind: 'file' }), '*/notes/*.md');
+    assert.equal(normalizeWildcardPattern('packages/*/docs/guide-*.md', { kind: 'file' }), 'packages/*/docs/guide-*.md');
+
+    for (const invalid of ['**/*.md', 'docs/**/*.md', '.agentic-dev/drafts/*', 'docs/*.txt', '../drafts/*.md', 'C:/drafts/*.md', '/abs/*.md', 'drafts/no-star.md']) {
+      assert.throws(() => normalizeWildcardPattern(invalid, { kind: 'file' }), error => error.code === 'E_PATTERN_INVALID', invalid);
+    }
+    assert.throws(() => normalizeWildcardPattern('.agentic-dev/drafts/*.md'), error => error.code === 'E_PATTERN_INVALID');
+  });
 });
 
 describe('single-segment wildcard expansion', () => {
@@ -106,6 +118,74 @@ describe('single-segment wildcard expansion', () => {
     const expanded = await expandWildcardPaths(root, ['*/.scratch'], { kind: 'dir', allowedLinks: ['escape'] });
     assert.ok(expanded.matches.includes('escape/.scratch'));
     assert.ok(expanded.matches.includes('skill-a/.scratch'));
+  });
+});
+
+describe('file wildcard expansion', () => {
+  async function fileWildcardFixture() {
+    const base = await makeTempDir();
+    const root = path.join(base, 'project');
+    const outside = path.join(base, 'outside');
+    await writeTree(root, {
+      'README.md': '# 首页\n',
+      'TOP.md': '# 顶层文档\n',
+      '.agentic-dev/drafts/alpha.md': '# 草稿 Alpha\n',
+      '.agentic-dev/drafts/beta-note.md': '# 草稿 Beta\n',
+      '.agentic-dev/drafts/.hidden.md': '# 隐藏草稿\n',
+      '.agentic-dev/drafts/readme.txt': 'plain text',
+      '.agentic-dev/drafts/nested/gamma.md': '# 子目录草稿\n',
+      'skill-a/notes/guide-intro.md': '# 指南 A\n',
+      'skill-b/notes/guide-intro.md': '# 指南 B\n',
+      'node_modules/pkg/notes/guide-intro.md': '# 依赖噪声\n',
+      '.hidden/notes/guide-intro.md': '# 隐藏目录噪声\n',
+    });
+    await writeTree(outside, { 'secret.md': '# 外部秘密\n' });
+    await fs.mkdir(path.dirname(path.join(root, '.agentic-dev/drafts')), { recursive: true });
+    await fs.symlink(outside, path.join(root, '.agentic-dev/drafts/linked-dir'), process.platform === 'win32' ? 'junction' : 'dir');
+    return { root, outside };
+  }
+
+  it('matches full relative file paths without crossing directories on *', async () => {
+    const { root } = await fileWildcardFixture();
+
+    const rootMd = await expandWildcardPaths(root, ['*.md'], { kind: 'file' });
+    assert.deepEqual(rootMd, { matches: ['README.md', 'TOP.md'], truncated: false });
+
+    const drafts = await expandWildcardPaths(root, ['.agentic-dev/drafts/*.md'], { kind: 'file' });
+    assert.deepEqual(drafts, {
+      matches: ['.agentic-dev/drafts/alpha.md', '.agentic-dev/drafts/beta-note.md'],
+      truncated: false,
+    });
+
+    const partial = await expandWildcardPaths(root, ['.agentic-dev/drafts/*-note.md'], { kind: 'file' });
+    assert.deepEqual(partial.matches, ['.agentic-dev/drafts/beta-note.md']);
+
+    const nestedOneLevel = await expandWildcardPaths(root, ['.agentic-dev/drafts/*/*.md'], { kind: 'file' });
+    assert.deepEqual(nestedOneLevel.matches, ['.agentic-dev/drafts/nested/gamma.md']);
+
+    const authorizedNested = await expandWildcardPaths(root, ['.agentic-dev/drafts/*/*.md'], {
+      kind: 'file',
+      allowedLinks: ['.agentic-dev/drafts/linked-dir'],
+    });
+    assert.deepEqual(authorizedNested.matches, [
+      '.agentic-dev/drafts/linked-dir/secret.md',
+      '.agentic-dev/drafts/nested/gamma.md',
+    ]);
+
+    const multiSegment = await expandWildcardPaths(root, ['*/notes/*.md'], { kind: 'file' });
+    assert.deepEqual(multiSegment.matches, ['skill-a/notes/guide-intro.md', 'skill-b/notes/guide-intro.md']);
+
+    const overlapping = await expandWildcardPaths(root, [
+      '.agentic-dev/drafts/*.md',
+      '.agentic-dev/drafts/beta-*.md',
+    ], { kind: 'file' });
+    assert.deepEqual(overlapping.matches, ['.agentic-dev/drafts/alpha.md', '.agentic-dev/drafts/beta-note.md']);
+
+    const capped = await expandWildcardPaths(root, ['.agentic-dev/drafts/*.md'], { kind: 'file', maxMatches: 1 });
+    assert.deepEqual(capped, { matches: ['.agentic-dev/drafts/alpha.md'], truncated: true });
+
+    const missing = await expandWildcardPaths(root, ['.agentic-dev/missing/*.md'], { kind: 'file' });
+    assert.deepEqual(missing, { matches: [], truncated: false });
   });
 });
 
@@ -167,7 +247,64 @@ describe('wildcard registration validation', () => {
     assert.deepEqual(created.documents, ['*/docs/agents/issue-tracker.md']);
   });
 
-  it('rejects malformed, non-Markdown, and zero-match wildcard entries', async () => {
+  it('saves and expands extra-document file wildcards and rejects invalid ones', async () => {
+    const root = await validationFixture();
+    await writeTree(root, {
+      '.agentic-dev/drafts/one.md': '# 草稿一\n',
+      '.agentic-dev/drafts/two.md': '# 草稿二\n',
+    });
+    const config = { projects: [], handoffs: [] };
+    const created = await upsertProject(config, {
+      root,
+      name: 'skills',
+      documents: '.agentic-dev/drafts/*.md',
+    });
+    assert.deepEqual(created.documents, ['.agentic-dev/drafts/*.md']);
+
+    const catalog = await projectCatalog(created);
+    assert.equal(catalog.error, undefined);
+    const draftDocs = catalog.other
+      .filter(doc => doc.path.startsWith('.agentic-dev/drafts/'))
+      .map(doc => ({ path: doc.path, name: doc.name }));
+    assert.deepEqual(draftDocs, [
+      { path: '.agentic-dev/drafts/one.md', name: '草稿一' },
+      { path: '.agentic-dev/drafts/two.md', name: '草稿二' },
+    ]);
+
+    const save = documents => upsertProject({ projects: [], handoffs: [] }, { root, name: 'skills', documents });
+    await assert.rejects(() => save(['.agentic-dev/drafts/*.txt']), /通配路径/);
+    await assert.rejects(() => save(['.agentic-dev/drafts/**/*.md']), /通配路径/);
+    const zeroMatch = await save(['.agentic-dev/drafts/missing-*.md']);
+    assert.deepEqual(zeroMatch.documents, ['.agentic-dev/drafts/missing-*.md']);
+  });
+
+  it('allows pre-configuring extra-document wildcards before matching folders or files exist', async () => {
+    const root = await makeTempDir();
+    const config = { projects: [], handoffs: [] };
+    const patterns = ['.agentic-dev/drafts/*.md', 'future-docs/*/notes-*.md'];
+    const created = await upsertProject(config, { root, name: 'early', documents: patterns });
+    assert.deepEqual(created.documents, patterns);
+
+    const emptyCatalog = await projectCatalog(created);
+    assert.equal(emptyCatalog.error, undefined);
+    assert.equal(emptyCatalog.other.some(doc => doc.path.endsWith('.md') && (doc.path.startsWith('.agentic-dev/drafts/') || doc.path.startsWith('future-docs/'))), false);
+
+    await writeTree(root, {
+      '.agentic-dev/drafts/later.md': '# 后补草稿\n',
+      'future-docs/a/notes-1.md': '# 后补笔记一\n',
+      'future-docs/a/notes-2.md': '# 后补笔记二\n',
+    });
+    const filledCatalog = await projectCatalog(created);
+    const laterPaths = filledCatalog.other.map(doc => doc.path).filter(item =>
+      item.startsWith('.agentic-dev/drafts/') || item.startsWith('future-docs/')).sort();
+    assert.deepEqual(laterPaths, [
+      '.agentic-dev/drafts/later.md',
+      'future-docs/a/notes-1.md',
+      'future-docs/a/notes-2.md',
+    ]);
+  });
+
+  it('rejects malformed or non-Markdown wildcard entries and zero-match tracker roots', async () => {
     const root = await validationFixture();
     const save = payload => upsertProject({ projects: [], handoffs: [] }, { root, name: 'skills', ...payload });
     for (const bad of ['**/.scratch', '*/notes/*', '../*/x']) {
@@ -175,7 +312,8 @@ describe('wildcard registration validation', () => {
     }
     await assert.rejects(() => save({ documents: ['*/docs/agents/issue-tracker.txt'] }), /通配路径/);
     await assert.rejects(() => save({ trackerRoots: ['*/missing'] }), /没有匹配/);
-    await assert.rejects(() => save({ documents: ['*/missing.md'] }), /没有匹配/);
+    const zeroMatchDocs = await save({ documents: ['*/missing.md'] });
+    assert.deepEqual(zeroMatchDocs.documents, ['*/missing.md']);
   });
 });
 

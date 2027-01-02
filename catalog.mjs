@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { readTicketAssessment } from './ticket-assessment.mjs';
-import { readFeatureCustomOverlays } from './ticket-overlay-protocol.mjs';
+import { readProjectCustomOverlays, readProjectOverlayStates } from './ticket-overlay-protocol.mjs';
 
 const markdownFile = /\.md$/i;
 export const SAFE_TEXT_EXTENSIONS = new Set([
@@ -35,7 +35,7 @@ const PROJECT_DOCS_SKIP_DIRS = new Set([
   'Library', 'Temp', 'Obj', 'Logs', 'UserSettings', 'Packages',
   '.desktop-data', '_archive', '_backup',
 ]);
-const PROJECT_DRAFT_DIRS = new Set(['.agentic-dev/drafts', '.agentic-dev/scratch']);
+const PROJECT_DRAFT_DIRS = new Set(['.agentic-dev/scratch']);
 const DOMAIN_FILENAMES = new Set([
   'GLOSSARY.md', 'GLOSSARY-MAP.md', 'CONTEXT.md', 'CONTEXT-MAP.md', 'UBIQUITOUS_LANGUAGE.md',
 ]);
@@ -64,12 +64,10 @@ export const CONFIG_CHECK_FILES = Object.freeze({
   domain: 'docs/agents/domain.md',
 });
 const ENTRY_RULE_FILES = Object.freeze(['AGENTS.md', 'CLAUDE.md']);
-// Default candidate directories for side-channel docs (probed after project.dirs and issue-tracker.md).
+// Default candidate directories for side-channel docs (probed after issue-tracker.md declarations).
 export const DEFAULT_INBOX_DIRS = Object.freeze(['.agentic-dev/inbox', 'inbox', 'docs/inbox']);
 export const DEFAULT_BUGS_DIRS = Object.freeze(['.agentic-dev/bugs', 'bugs', 'docs/bugs']);
 export const DEFAULT_OUT_OF_SCOPE_DIR = '.out-of-scope';
-export const DEFAULT_TASKS_DIRS = Object.freeze(['.agentic-dev/tasks', 'tasks', 'docs/tasks']);
-const TASK_BOARD_FILENAMES = Object.freeze(['_taskboard.md', 'taskboard.md', 'TASKS.md']);
 export const DEFAULT_KNOWLEDGE_DIRS = Object.freeze([
   '.agentic-dev/knowledge',
   '.agentic-dev/logs',
@@ -229,9 +227,11 @@ export function isWildcardPath(raw) {
 }
 
 /**
- * Normalize one single-segment wildcard path. `*` must occupy a whole segment
- * and may appear once; no partial wildcard, `**`, absolute path or parent
- * traversal is accepted. Document patterns must still name a Markdown file.
+ * Normalize one wildcard path pattern. For `kind: 'dir'`, `*` must occupy one
+ * whole segment and may appear once (one skipped folder level). For `kind: 'file'`,
+ * `*` may match any part of a segment (including `*.md`) across one or more
+ * segments, never crosses `/` (`**` is rejected), and the pattern must end with
+ * `.md`. Absolute paths and parent traversal are always rejected.
  */
 export function normalizeWildcardPattern(raw, { kind = 'dir' } = {}) {
   const trimmed = slash(String(raw ?? '').trim()).replace(/\/+$/, '');
@@ -245,24 +245,130 @@ export function normalizeWildcardPattern(raw, { kind = 'dir' } = {}) {
     throw codedError('通配路径格式无效', 'E_PATTERN_INVALID');
   }
   const wildcards = segments.filter(segment => segment.includes('*'));
-  if (wildcards.length !== 1 || wildcards[0] !== '*') {
-    throw codedError('通配路径格式无效', 'E_PATTERN_INVALID');
+  if (kind === 'file') {
+    if (!wildcards.length || segments.some(segment => segment.includes('**')) || !markdownFile.test(normalized)) {
+      throw codedError('通配路径格式无效', 'E_PATTERN_INVALID');
+    }
+    return normalized;
   }
-  if (kind === 'file' && !markdownFile.test(normalized)) {
+  if (wildcards.length !== 1 || wildcards[0] !== '*') {
     throw codedError('通配路径格式无效', 'E_PATTERN_INVALID');
   }
   return normalized;
 }
 
+function wildcardSegmentMatcher(segment) {
+  const source = segment
+    .split('*')
+    .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*');
+  return new RegExp('^' + source + '$', process.platform === 'win32' ? 'i' : '');
+}
+
 /**
- * Expand single-segment wildcard paths against the project root. One `*`
- * matches one child directory immediately below its prefix; only existing
- * directories/files inside the project's path boundary are returned. Ignored
- * directories such as `.git` and `node_modules` are skipped, and the result is
- * capped at `maxMatches` (with `truncated` telling the caller the cap hit).
+ * Expand one file wildcard pattern by full relative path. Literal segments
+ * navigate directly (so `.agentic-dev/drafts/*.md` can name a dot-directory);
+ * wildcard segments list child entries matching `*` within that segment only
+ * (`*` never crosses `/`), skipping ignored folders, leading-dot names and
+ * links outside the authorized boundary. Every candidate file is checked by
+ * `fileInside` before being admitted.
+ */
+async function expandFilePattern(root, pattern, context, { maxMatches, state }) {
+  const segments = pattern.split('/');
+  const visitedDirs = new Set();
+
+  async function pushFile(relPath) {
+    if (state.truncated) return;
+    try {
+      await fileInside(root, relPath, { boundary: context });
+    } catch {
+      return;
+    }
+    const matchedRel = posixRel(relPath);
+    if (!matchedRel) return;
+    const key = relKey(matchedRel);
+    if (state.seen.has(key)) return;
+    if (state.matches.length >= maxMatches) {
+      state.truncated = true;
+      return;
+    }
+    state.seen.add(key);
+    state.matches.push(matchedRel);
+  }
+
+  async function walk(currentReal, currentRel, index) {
+    if (state.truncated) return;
+    const segment = segments[index];
+    const isLast = index === segments.length - 1;
+
+    if (!segment.includes('*')) {
+      const targetRel = currentRel ? currentRel + '/' + segment : segment;
+      try {
+        if (isLast) {
+          await pushFile(targetRel);
+        } else {
+          const checked = await dirInside(root, targetRel, { boundary: context });
+          await walk(checked.canonical, checked.relative, index + 1);
+        }
+      } catch {
+        // Missing or boundary-blocked literal segments simply produce no match.
+      }
+      return;
+    }
+
+    const matchesSegment = wildcardSegmentMatcher(segment);
+    let dirEntries;
+    try {
+      dirEntries = await entries(currentReal);
+    } catch {
+      return;
+    }
+    const sorted = [...dirEntries].sort((a, b) => a.name.localeCompare(b.name, 'en'));
+    for (const entry of sorted) {
+      if (state.truncated) return;
+      if (shouldSkipWalkDir(entry.name) || !matchesSegment.test(entry.name)) continue;
+      const childRel = currentRel ? currentRel + '/' + entry.name : entry.name;
+      if (isLast) {
+        await pushFile(childRel);
+        continue;
+      }
+      try {
+        const childReal = await fs.realpath(path.resolve(root, childRel));
+        if (!(await fs.stat(childReal)).isDirectory()) continue;
+        if (!isPathAllowedByRoots(childRel, childReal, context, { allowMountItself: true })) continue;
+        const visitKey = pathKey(childReal) + '|' + (index + 1);
+        if (visitedDirs.has(visitKey)) continue;
+        visitedDirs.add(visitKey);
+        await walk(childReal, childRel, index + 1);
+      } catch {
+        // Unreadable or boundary-blocked candidate folders are skipped.
+      }
+    }
+  }
+
+  const base = await dirInside(root, '.', { boundary: context });
+  await walk(base.canonical, '', 0);
+}
+
+/**
+ * Expand wildcard paths against the project root. For `kind: 'dir'`, one `*`
+ * matches one child directory immediately below its prefix; for `kind: 'file'`,
+ * `*` matches within each path segment of the relative file path. Only existing
+ * entries inside the project's path boundary are returned. Ignored directories
+ * such as `.git` and `node_modules` are skipped by `*`, and the result is capped
+ * at `maxMatches` (with `truncated` telling the caller the cap hit).
  */
 export async function expandWildcardPaths(root, patterns, { kind = 'dir', boundary = null, allowedLinks = [], maxMatches = MAX_WILDCARD_MATCHES } = {}) {
   const context = await boundaryFor(root, allowedLinks, boundary);
+  if (kind === 'file') {
+    const state = { matches: [], seen: new Set(), truncated: false };
+    for (const raw of Array.isArray(patterns) ? patterns : [patterns]) {
+      if (state.truncated) break;
+      const pattern = normalizeWildcardPattern(raw, { kind });
+      await expandFilePattern(root, pattern, context, { maxMatches, state });
+    }
+    return { matches: state.matches, truncated: state.truncated };
+  }
   const matches = [];
   const seen = new Set();
   let truncated = false;
@@ -873,6 +979,36 @@ function parseBlockers(blockers) {
   return { blockerIds: [...ids], unresolvedDependency };
 }
 
+// Top-level record sections written once implementation or acceptance work has
+// happened. Variations in date suffixes or English titles still count; a
+// placeholder body does not.
+const RECORD_SECTION_TITLE = /^(?:实施(?:与验收)?(?:记录|日志)|实现记录|验收记录|进度记录|implementation(?:\s*(?:&|and)\s*(?:verification|acceptance))?\s+(?:log|record|notes?)|verification\s+log|acceptance\s+(?:log|record)|progress\s+(?:log|record))\s*(?:[（(][^）)]*[）)])?\s*[:：]?$/i;
+const RECORD_PLACEHOLDER = /^(?:[-*]\s*)?(?:待补充|待填写|待记录|待更新|待完善|暂无|暂无记录|无|n\/?a|tbd|todo|pending|to be filled|not yet)[\s。.！!]*$/i;
+
+// Headings inside fenced code blocks are examples, not real sections.
+function stripFencedBlocks(markdown) {
+  let fence = null;
+  return markdown.split(/\r?\n/).map(line => {
+    const marker = line.match(/^\s*(`{3,}|~{3,})/)?.[1];
+    if (marker) {
+      const char = marker[0];
+      if (!fence) { fence = char; return ''; }
+      if (fence === char) { fence = null; return ''; }
+    }
+    return fence ? '' : line;
+  }).join('\n');
+}
+
+function hasRecordContent(body) {
+  const text = String(body ?? '').replace(/<!--[\s\S]*?-->/g, '').trim();
+  return Boolean(text) && !RECORD_PLACEHOLDER.test(text) && /[\p{L}\p{N}]/u.test(text);
+}
+
+function implementationRecord(content) {
+  return sections(stripFencedBlocks(content)).some(section =>
+    RECORD_SECTION_TITLE.test(section.title) && hasRecordContent(section.body));
+}
+
 export function issueRecord(content, filename, relative, mtime, isMap, statusMap = null) {
   const sourceRevision = createHash('sha256').update(content, 'utf8').digest('hex');
   content = content.replace(/^\uFEFF/, '');
@@ -881,6 +1017,7 @@ export function issueRecord(content, filename, relative, mtime, isMap, statusMap
   const mappedStatus = statusToken ? statusMap?.get(statusToken.toLowerCase()) : undefined;
   const canonicalStatus = mappedStatus ?? statusToken;
   const issueSections = sections(content);
+  const hasImplementationRecord = implementationRecord(content);
   const blockers = field(content, 'Blocked by') || issueSections.find(section => /^blocked by$/i.test(section.title))?.body || '';
   const { blockerIds, unresolvedDependency } = parseBlockers(blockers);
   const type = field(content, 'Type');
@@ -925,7 +1062,7 @@ export function issueRecord(content, filename, relative, mtime, isMap, statusMap
     blockerIds, blockers, unresolvedDependency,
     complete: isTerminal || autoCompleted, cancelled: isNoWork, active: active.test(canonicalStatus),
     ready: ready.test(canonicalStatus), acceptance, decision, requiresHumanAcceptance, acceptanceRequest, sourceRevision,
-    progressNote, criteriaDone, requestText,
+    progressNote, criteriaDone, requestText, hasImplementationRecord,
     criteria: { checked: checkbox.filter(match => match[1] !== ' ').length, total: checkbox.length },
     criteriaItems,
   };
@@ -955,7 +1092,8 @@ export function resolveDependencies(issues) {
       : issue.progressNote?.trim() ? '进度回执：' + issue.progressNote.trim()
       : '验收勾选 ' + checked + '/' + total + ' 项';
     issue.actionable = issue.ready && !issue.acceptance && !issue.decision && !issue.waiting.length
-      && !issue.unknown.length && !issue.unresolvedDependency && !issue.cyclic && !issue.progressing;
+      && !issue.unknown.length && !issue.unresolvedDependency && !issue.cyclic && !issue.progressing
+      && !issue.hasImplementationRecord;
   }
 }
 
@@ -1015,19 +1153,14 @@ function addTrackerRoot(targetSet, rawDir) {
 const SIDE_DIR_KEY_PATTERNS = [
   ['inbox', /^(?:收件箱(?:目录|路径)?|待分流(?:目录|路径)?|inbox(?:[\s_-]?dir)?)$/i],
   ['bugs', /^(?:缺陷(?:目录|路径)?|故障(?:目录|路径)?|bug(?:s)?(?:[\s_-]?dir)?)$/i],
-  ['taskBoard', /^(?:任务面板(?:文件|路径)?|任务看板(?:文件|路径)?|task[\s_-]?board(?:[\s_-]?file)?)$/i],
-  ['tasks', /^(?:任务(?:目录|路径)?|进度(?:目录|追踪|路径)?|task(?:s)?(?:[\s_-]?dir)?)$/i],
   ['knowledge', /^(?:知识(?:库|目录|路径)?|调研(?:目录|路径)?|知识与调研(?:目录|路径)?|知识与日志(?:目录|路径)?|知识源|knowledge(?:[\s_-]?dirs?)?|research(?:[\s_-]?dirs?)?|wiki(?:[\s_-]?dirs?)?)$/i],
 ];
-const TASK_BOARD_PROSE_KEYWORD = /(?:任务面板|任务看板|\btask[\s_-]?board\b)/i;
 const TRACKER_ROOT_LINE_RE = /(tracker|plan|scratch|spec|issue|规格|票据|计划|跟踪)/i;
 const SIDE_DIR_PROSE_KEYWORDS = [
   ['inbox', /(?:收件箱|待分流|\binbox\b)/i],
   ['bugs', /(?:缺陷|故障|\bbugs?\b)/i],
-  ['tasks', /(?:任务目录|进度目录|进度追踪|\btasks?[\s_-]?dir\b)/i],
   ['knowledge', /(?:知识库|知识目录|知识与调研|调研目录|调研文档|调研报告|\bknowledge\b|\bresearch\b)/i],
 ];
-const TASK_BOARD_FILENAME_RE = /(?:^|\/)(?:_?taskboard|tasks)\.md$/i;
 const PLACEHOLDER_PATH_RE = /[<>{}*]/;
 
 function addDeclaredRelDir(targetSet, rawDir) {
@@ -1036,16 +1169,6 @@ function addDeclaredRelDir(targetSet, rawDir) {
   const normalized = normalizeRelDir(cleaned);
   if (!normalized || normalized === '.') return;
   targetSet.add(normalized);
-}
-
-function addDeclaredTaskBoard(boardSet, tasksSet, rawFile, baseDir = '') {
-  const cleaned = String(rawFile ?? '').trim();
-  if (!cleaned || PLACEHOLDER_PATH_RE.test(cleaned)) return;
-  const resolved = resolveDocLink(baseDir, cleaned);
-  if (!resolved) return;
-  boardSet.add(resolved);
-  const parent = path.posix.dirname(resolved);
-  if (parent && parent !== '.') tasksSet.add(parent);
 }
 
 function classifySideDirKey(rawKey) {
@@ -1061,7 +1184,6 @@ function inferSideDirKindFromPath(relDir) {
   const last = segments.at(-1) ?? '';
   if (last === 'inbox' || segments.includes('inbox')) return 'inbox';
   if (last === 'bugs' || last === 'bug' || segments.includes('bugs')) return 'bugs';
-  if (last === 'tasks' || segments.includes('tasks')) return 'tasks';
   if (last === 'knowledge' || last === 'research' || last === 'logs' || last === 'wiki') return 'knowledge';
   return null;
 }
@@ -1086,20 +1208,8 @@ function extractPathsFromValue(value) {
 
 function recordSideToken(kind, token, dirs) {
   const { raw, isLink } = token;
-  if (!raw) return;
-  const placeholderProgress = raw.match(/^([a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*)\/(?:<[^>\r\n]+>|\{[^{}\r\n]+\}|\[[^\]\r\n]+\]|\*)\/progress\.md$/i);
-  if (placeholderProgress) {
-    addDeclaredRelDir(dirs.tasks, placeholderProgress[1]);
-    return;
-  }
-  if (kind === 'taskBoard' || (kind === 'tasks' && TASK_BOARD_FILENAME_RE.test(raw))) {
-    if (markdownFile.test(raw)) {
-      addDeclaredTaskBoard(dirs.taskBoard, dirs.tasks, raw, isLink ? 'docs/agents' : '');
-      return;
-    }
-  }
-  if (markdownFile.test(raw)) return;
-  if (kind === 'inbox' || kind === 'bugs' || kind === 'tasks' || kind === 'knowledge') {
+  if (!raw || markdownFile.test(raw)) return;
+  if (kind === 'inbox' || kind === 'bugs' || kind === 'knowledge') {
     const resolved = isLink ? resolveDirLink('docs/agents', raw) : raw;
     if (resolved) addDeclaredRelDir(dirs[kind], resolved);
   }
@@ -1107,6 +1217,7 @@ function recordSideToken(kind, token, dirs) {
 
 /**
  * Parse `docs/agents/issue-tracker.md` for declared tracker roots, roadmaps and side-channel dirs.
+ * Custom progress files and task boards are not workbench concepts: paths to them are ignored.
  */
 export function parseIssueTrackerDoc(markdown) {
   const text = slash(String(markdown ?? ''));
@@ -1115,19 +1226,14 @@ export function parseIssueTrackerDoc(markdown) {
   const dirs = {
     inbox: new Set(),
     bugs: new Set(),
-    tasks: new Set(),
-    taskBoard: new Set(),
     knowledge: new Set(),
   };
 
-  // 1. Placeholder paths like `docs/plan/<effort>/spec.md`, `.scratch/<feature>/issues/`,
-  //    or `work/tasks/<feature>/progress.md`
+  // 1. Placeholder paths like `docs/plan/<effort>/spec.md` or `.scratch/<feature>/issues/`;
+  //    `.../progress.md` templates are not tracker roots and are skipped.
   for (const match of text.matchAll(/([a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*)\/(?:<[^>\r\n]+>|\{[^{}\r\n]+\}|\[[^\]\r\n]+\]|\*)\/([^\s`'"()（）]*)/g)) {
     const tail = match[2] || '';
-    if (/progress\.md/i.test(tail)) {
-      addDeclaredRelDir(dirs.tasks, match[1]);
-      continue;
-    }
+    if (/progress\.md/i.test(tail)) continue;
     addTrackerRoot(trackerRoots, match[1]);
   }
 
@@ -1170,13 +1276,7 @@ export function parseIssueTrackerDoc(markdown) {
       continue;
     }
 
-    // Prose / bullet line: extract explicit taskBoard `.md` files and keyword-matched backticked dirs.
-    for (const match of line.matchAll(/`([^`\r\n]+\.md)`/gi)) {
-      const candidate = match[1].trim();
-      if (TASK_BOARD_FILENAME_RE.test(candidate) || TASK_BOARD_PROSE_KEYWORD.test(line)) {
-        addDeclaredTaskBoard(dirs.taskBoard, dirs.tasks, candidate);
-      }
-    }
+    // Prose / bullet line: extract keyword-matched backticked dirs.
     const lineKinds = SIDE_DIR_PROSE_KEYWORDS
       .filter(([, pattern]) => pattern.test(line))
       .map(([kind]) => kind);
@@ -1197,7 +1297,7 @@ export function parseIssueTrackerDoc(markdown) {
     }
   }
 
-  const sideChannelDirs = new Set([...dirs.inbox, ...dirs.bugs, ...dirs.tasks, ...dirs.knowledge]);
+  const sideChannelDirs = new Set([...dirs.inbox, ...dirs.bugs, ...dirs.knowledge]);
 
   // 5. Backticked explicit directories on lines declaring tracker/plan/spec/issue roots
   //    and ASCII tree blocks (`docs/plan/` followed by `├── roadmap.md` / `└── <effort>/`)
@@ -1233,8 +1333,6 @@ export function parseIssueTrackerDoc(markdown) {
     dirs: {
       inbox: [...dirs.inbox],
       bugs: [...dirs.bugs],
-      tasks: [...dirs.tasks],
-      taskBoard: [...dirs.taskBoard],
       knowledge: [...dirs.knowledge],
     },
   };
@@ -1616,15 +1714,6 @@ export function specSectionSummaries(markdown) {
 
 // Status a task row takes from the coloured dot opening its status cell. Any other
 // symbol, or none, leaves the row unmarked; nothing is inferred from the wording.
-const TASK_BOARD_DOTS = [
-  ['🔴', 'not-started'],
-  ['🟡', 'in-progress'],
-  ['🟠', 'paused'],
-  ['🟢', 'done'],
-  ['⚫', 'cancelled'],
-];
-const TASK_BOARD_DOT = new RegExp('^(' + TASK_BOARD_DOTS.map(([dot]) => dot).join('|') + ')\\uFE0F?\\s*', 'u');
-const TASK_BOARD_DOT_STATUS = new Map(TASK_BOARD_DOTS);
 const TABLE_ROW = /^\s*\|(.*)\|\s*$/;
 const TABLE_DELIMITER_CELL = /^:?-+:?$/;
 
@@ -1651,161 +1740,6 @@ function tableCells(line) {
   }
   cells.push(cell);
   return cells;
-}
-
-/**
- * Plain text of a task board cell: a wiki link keeps its label, and other links
- * and emphasis marks are dropped.
- */
-function taskBoardText(cell) {
-  return stripInlineMarks(String(cell ?? '').replace(/\[\[([^\]]+)\]\]/g, (_, link) => link.slice(link.indexOf('|') + 1)));
-}
-
-/**
- * Status and note of a task row, read from its status cell. The status follows
- * the coloured dot opening the cell; without a known dot the row is `unmarked`
- * and its note is the whole cell.
- */
-function taskBoardStatus(cell) {
-  const text = taskBoardText(cell).trim();
-  const dot = text.match(TASK_BOARD_DOT);
-  if (!dot) return { status: 'unmarked', note: text };
-  return { status: TASK_BOARD_DOT_STATUS.get(dot[1]), note: text.slice(dot[0].length).trim() };
-}
-
-const DEFAULT_TASKS_DIR = DEFAULT_TASKS_DIRS[0];
-// A wiki link keeps its target before the label pipe; a standard link keeps its
-// destination. An image (`![…]`) is never a progress entry.
-const TASK_BOARD_LINK = /(!?)\[\[([^\]]+)\]\]|(!?)\[([^\]]*)\]\(([^)]*)\)/g;
-
-/**
- * Project-relative path a link target of a task board cell points at, or an
- * empty string when the target leaves the project root. Wiki targets resolve
- * against the active tasks directory: a target already prefixed with `tasksDir`
- * stays as written, a target prefixed with the last segment of `tasksDir`
- * (such as `tasks/…` under `.agentic-dev/tasks` or `docs/tasks`) joins with
- * its parent directory, and anything else resolves inside `tasksDir`. Standard
- * link targets resolve against the board's own directory. `.` and `..` segments
- * are normalized and root escapes return an empty string.
- */
-function resolveTaskBoardTarget(target, wiki, tasksDir = DEFAULT_TASKS_DIR) {
-  const clean = slash(String(target ?? '')).split('#')[0].trim();
-  if (!clean || isAbsoluteInputPath(clean) || /^[a-z][a-z\d+.-]*:/i.test(clean)) return '';
-  const dir = normalizeRelDir(tasksDir) || DEFAULT_TASKS_DIR;
-  let joined;
-  if (wiki) {
-    if (dir === DEFAULT_TASKS_DIR && clean.startsWith('.agentic-dev/')) joined = clean;
-    else if (dir !== '.' && clean.startsWith(dir + '/')) joined = clean;
-    else if (dir.includes('/') && clean.startsWith(path.posix.basename(dir) + '/')) {
-      joined = path.posix.dirname(dir) + '/' + clean;
-    } else {
-      joined = dir === '.' ? clean : dir + '/' + clean;
-    }
-  } else {
-    joined = dir === '.' ? clean : dir + '/' + clean;
-  }
-  const normalized = path.posix.normalize(joined);
-  if (normalized === '..' || normalized.startsWith('../') || isAbsoluteInputPath(normalized)) return '';
-  return normalized.replace(/^\.\//, '');
-}
-
-/**
- * Destination of a standard Markdown link: the inside of an `<…>` form, or the
- * text up to the first whitespace (a link title after it is dropped).
- */
-function standardLinkTarget(destination) {
-  const raw = String(destination ?? '').trim();
-  if (raw.startsWith('<')) {
-    const close = raw.indexOf('>');
-    return close > 0 ? raw.slice(1, close) : '';
-  }
-  return raw.split(/\s/)[0] ?? '';
-}
-
-/**
- * Progress file candidate of a task row: the first link of its title cell that
- * resolves, then the first of its status cell. Whether the candidate really is
- * a progress entry is decided by the scan, which can see the disk.
- */
-function taskBoardProgressPath(cells, tasksDir = DEFAULT_TASKS_DIR) {
-  for (const cell of cells) {
-    for (const match of String(cell ?? '').matchAll(TASK_BOARD_LINK)) {
-      if (match[1] || match[3]) continue;
-      const wiki = match[2] !== undefined;
-      const raw = wiki ? match[2].split('|')[0] : standardLinkTarget(match[5]);
-      const resolved = resolveTaskBoardTarget(raw, wiki, tasksDir);
-      if (resolved) return resolved;
-    }
-  }
-  return '';
-}
-
-/**
- * Parse the task table of a task board. Recognition goes by the header: the
- * first table whose header has a 任务 cell and a 状态 cell is read and every
- * other table, such as a status legend, is ignored. Columns are located by
- * header text, so their order is free; 任务 and 状态 are required, 模块 and
- * 最后更新 are optional. A long table is often cut by blank lines into
- * segments that repeat neither the header nor the delimiter row: rows after
- * such a gap belong to the table as long as they keep its column count, and
- * the first line that is anything else ends the table. Rows keep the order
- * of the board. Each row carries `title`, `module`, `status`, `note`,
- * `updated` and `progressPath`; the status follows the coloured dot opening
- * the status cell and the note is the text after it. `progressPath` is the
- * project-relative candidate read from the links of the title and status
- * cells, empty when neither holds a usable link; the scan decides what it
- * points at.
- */
-export function parseTaskBoard(markdown, { tasksDir = DEFAULT_TASKS_DIR } = {}) {
-  const lines = String(markdown ?? '').split(/\r?\n/);
-  const isDelimiterRow = line => Boolean(tableCells(line)?.every(cell => TABLE_DELIMITER_CELL.test(cell.trim())));
-  for (let i = 0; i + 1 < lines.length; i++) {
-    const header = tableCells(lines[i])?.map(cell => cell.trim());
-    if (!header || !isDelimiterRow(lines[i + 1])) continue;
-    let end = i + 2;
-    while (end < lines.length && tableCells(lines[end])) end++;
-    const columnOf = (...names) => {
-      const lower = header.map(cell => cell.toLowerCase());
-      for (const name of names) {
-        const index = lower.indexOf(name.toLowerCase());
-        if (index !== -1) return index;
-      }
-      return -1;
-    };
-    const taskColumn = columnOf('任务', 'Task');
-    const statusColumn = columnOf('状态', 'Status');
-    // Not a task table: step over its body so it is never read as a later header.
-    if (taskColumn === -1 || statusColumn === -1) { i = end - 1; continue; }
-    const moduleColumn = columnOf('模块', 'Module');
-    const updatedColumn = columnOf('最后更新', 'Last Updated', 'Updated');
-    const body = lines.slice(i + 2, end);
-    // Continuation rows: past blank lines, table rows of the same column count that are not the header of a
-    // table of their own. A line that is a heading, a paragraph, a rule, such a header or a row of another
-    // column count ends the table.
-    for (let next = end; ; next++) {
-      while (next < lines.length && lines[next].trim() === '') next++;
-      const cells = tableCells(lines[next]);
-      if (!cells || cells.length !== header.length || isDelimiterRow(lines[next + 1])) break;
-      body.push(lines[next]);
-    }
-    // A column the board lacks reads as empty text.
-    const cellText = (cells, column) => taskBoardText(column === -1 ? '' : cells[column]).trim();
-    const rows = [];
-    for (const line of body) {
-      const cells = tableCells(line);
-      // A row that names no task is a spacer, not a task.
-      if (!cellText(cells, taskColumn)) continue;
-      rows.push({
-        title: cellText(cells, taskColumn),
-        module: cellText(cells, moduleColumn),
-        ...taskBoardStatus(cells[statusColumn]),
-        updated: cellText(cells, updatedColumn),
-        progressPath: taskBoardProgressPath([cells[taskColumn], cells[statusColumn]], tasksDir),
-      });
-    }
-    return { recognized: true, rows };
-  }
-  return { recognized: false, rows: [] };
 }
 
 // Glossary term layouts recognised by parseGlossary: a `**term**: definition`
@@ -1912,8 +1846,6 @@ export function parseGlossary(markdown) {
   return { recognized: true, categories: [...new Set(terms.map(term => term.category).filter(Boolean))], terms };
 }
 
-const PROGRESS_FILE = 'progress.md';
-
 /** Direct-child Markdown files of one knowledge source directory, name-sorted; a missing directory contributes none. */
 async function knowledgeSourceEntries(root, relative, boundary = null) {
   try {
@@ -1923,116 +1855,6 @@ async function knowledgeSourceEntries(root, relative, boundary = null) {
       .sort((a, b) => a.name.localeCompare(b.name, 'en'));
   } catch {
     return [];
-  }
-}
-
-/** One frontmatter value of a progress file's metadata block, or an empty string. */
-function progressField(frontmatter, name) {
-  return frontmatter.match(new RegExp('^\\s*' + name + '\\s*:\\s*"?([^"\\r\\n]+?)"?\\s*$', 'im'))?.[1].trim() ?? '';
-}
-
-/**
- * 「下一步」of a progress file: the labelled list item (`- **下一步**：…`) or the
- * `## 下一步` section, collapsed to one line. Empty when neither is present —
- * the summary is best-effort and never a correctness dependency.
- */
-function extractNextStep(markdown) {
-  const body = String(markdown ?? '').replace(FRONTMATTER_BLOCK, '');
-  const item = body.match(/^\s*[-*+]\s+(?:\*\*|__)?(?:下一步|next(?:\s+step)?)(?:\*\*|__)?\s*[:：]\s*(.+)$/im)?.[1];
-  const text = item ?? sections(body).find(part => /^(?:下一步|next(?:\s+step)?)$/i.test(part.title))?.body ?? '';
-  return stripInlineMarks(text.replace(/^\s*[-*+]\s+/gm, '')).replace(/\s+/g, ' ').trim();
-}
-
-/**
- * Metadata of a progress file: frontmatter title, updated date and status,
- * plus the best-effort 「下一步」. `fallbackTitle` stands in when the
- * frontmatter names no title; the updated date falls back to the file's
- * modification date.
- */
-function progressMeta(markdown, stat, fallbackTitle) {
-  const frontmatter = String(markdown ?? '').match(FRONTMATTER_BLOCK)?.[0] ?? '';
-  const updated = progressField(frontmatter, 'updated').match(/\d{4}-\d{2}-\d{2}/)?.[0]
-    ?? (Number.isFinite(stat?.mtimeMs) ? formatLocalDate(stat.mtimeMs) : '');
-  return {
-    title: progressField(frontmatter, 'title') || fallbackTitle,
-    updated,
-    status: progressField(frontmatter, 'status'),
-    next: extractNextStep(markdown),
-  };
-}
-
-/** Read one project file as progress metadata; null when it is not a readable Markdown file inside the project. */
-async function readProgressFile(root, relative, fallbackTitle, boundary = null) {
-  try {
-    const file = await fileInside(root, relative, { boundary });
-    const [content, stat] = await Promise.all([readMarkdown(file), fs.stat(file)]);
-    return progressMeta(content, stat, fallbackTitle);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Progress files of the tasks directory: the `progress.md` of each first-level
- * subdirectory, dot-directories skipped and deeper levels left alone. Each
- * entry carries the full metadata the task rows reuse; the scan record keeps
- * only path, title and updated.
- */
-async function listProgressFiles(root, tasksDir = DEFAULT_TASKS_DIR, boundary = null) {
-  if (!tasksDir) return [];
-  let dir;
-  try {
-    dir = await dirInside(root, tasksDir, { boundary });
-  } catch {
-    return [];
-  }
-  const subdirs = (await entries(dir.canonical))
-    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
-    .sort((a, b) => a.name.localeCompare(b.name, 'en'));
-  const files = await Promise.all(subdirs.map(async subdir => {
-    const relative = dir.relative === '.' ? subdir.name + '/' + PROGRESS_FILE : dir.relative + '/' + subdir.name + '/' + PROGRESS_FILE;
-    const meta = await readProgressFile(root, relative, subdir.name, boundary);
-    return meta ? { path: relative, ...meta } : null;
-  }));
-  return files.filter(Boolean);
-}
-
-/**
- * What a task row's progress candidate points at. A candidate that is a file
- * on disk is an entry whatever its name (a wiki target gains the `.md` the
- * file on disk carries); a directory is followed to the `progress.md` inside
- * it; a candidate named `progress.md` that is not on disk stays on the row,
- * marked missing. Anything else is no progress entry and is cleared, so a
- * link to another document is never reported as a missing progress file.
- */
-async function resolveTaskProgress(root, candidate, known, boundary = null) {
-  const asFile = /\.md$/i.test(candidate) ? candidate : candidate + '.md';
-  const meta = known.get(asFile) ?? await readProgressFile(root, asFile, path.posix.basename(asFile, '.md'), boundary);
-  if (meta) return { path: asFile, progress: { path: asFile, ...meta } };
-  try {
-    await dirInside(root, candidate, { boundary });
-    const inside = candidate + '/' + PROGRESS_FILE;
-    const innerMeta = known.get(inside) ?? await readProgressFile(root, inside, path.posix.basename(candidate), boundary);
-    if (innerMeta) return { path: inside, progress: { path: inside, ...innerMeta } };
-  } catch { /* Not a directory: fall through to the name check. */ }
-  if (/(?:^|\/)progress\.md$/i.test(asFile)) return { path: asFile, progress: { path: asFile, missing: true } };
-  return { path: '', progress: null };
-}
-
-/**
- * Attach progress records to the task rows: each row's candidate is checked
- * against the disk, the row's `progressPath` becomes the file it really
- * points at (empty when it is no entry) and the row gains a `progress` field.
- * `census` holds the already-read metadata of the tasks directory, so a
- * linked progress file is read once.
- */
-async function enrichTaskBoardProgress(root, taskBoard, census, boundary = null) {
-  const known = new Map(census.map(item => [item.path, item]));
-  for (const row of taskBoard.rows ?? []) {
-    if (!row.progressPath) continue;
-    const resolved = await resolveTaskProgress(root, row.progressPath, known, boundary);
-    row.progressPath = resolved.path;
-    if (resolved.progress) row.progress = resolved.progress;
   }
 }
 
@@ -2080,8 +1902,7 @@ async function feature(root, relDir, sourceRoot, statusMap, boundary = null) {
   const decisions = [...mapSections.filter(section => /^(决策索引|已确定的边界|decisions.so.far)\s*$/i.test(section.title))
     .map(section => ({ ...section, path: map.path })), ...specSections.filter(section => /^(实施决策|实现决策|implementation decisions)\s*$/i.test(section.title))
     .map(section => ({ ...section, path: spec.path }))];
-  const assessment = spec ? await readTicketAssessment(root, relDir, issues, MAX_DOC_BYTES, boundary) : undefined;
-  const customOverlays = await readFeatureCustomOverlays(root, relDir, issues, MAX_DOC_BYTES, boundary);
+  const assessment = (spec || map) ? await readTicketAssessment(root, relDir, issues, MAX_DOC_BYTES, boundary) : undefined;
   return {
     id: relDir, sourceRoot,
     // 功能类型：both = 规格＋地图，map = 纯探索地图，spec = 纯规格；纯票据目录无 kind 可判时为 null。
@@ -2089,7 +1910,6 @@ async function feature(root, relDir, sourceRoot, statusMap, boundary = null) {
     name: map?.name ?? spec?.name ?? issues[0].name, spec, map, issues, current,
     mapSections, decisions,
     ...(assessment ? { assessment } : {}),
-    ...(customOverlays ? { customOverlays } : {}),
     mtime: Math.max(spec?.mtime ?? 0, map?.mtime ?? 0, ...issues.map(issue => issue.mtime)),
   };
 }
@@ -2110,13 +1930,11 @@ function extractBugStatus(markdown) {
 const EMPTY_DECLARED_DIRS = Object.freeze({
   inbox: [],
   bugs: [],
-  tasks: [],
-  taskBoard: [],
   knowledge: [],
 });
 
 function emptyResolvedDirs() {
-  return { inbox: null, bugs: null, tasks: null, taskBoard: null, knowledge: [] };
+  return { inbox: null, bugs: null, knowledge: [] };
 }
 
 async function probeDir(root, raw, boundary = null) {
@@ -2130,37 +1948,22 @@ async function probeDir(root, raw, boundary = null) {
   }
 }
 
-async function probeFile(root, raw, boundary = null) {
-  const rel = slash(String(raw ?? '').trim()).replace(/^\.\//, '');
-  if (!rel) return null;
-  try {
-    await fileInside(root, rel, { boundary });
-    return rel;
-  } catch {
-    return null;
-  }
-}
-
-async function resolveSingleDir(root, configuredRaw, declaredList, defaultList, boundary = null) {
-  const explicit = typeof configuredRaw === 'string' ? configuredRaw.trim() : '';
-  if (explicit) {
-    return { dir: await probeDir(root, explicit, boundary), source: 'config' };
-  }
+async function resolveSingleDir(root, declaredList, defaultList, boundary = null) {
   const seen = new Set();
   for (const candidate of declaredList ?? []) {
     const key = normalizeRelDir(candidate);
     if (!key || seen.has(key)) continue;
     seen.add(key);
     const hit = await probeDir(root, key, boundary);
-    if (hit) return { dir: hit, source: 'tracker' };
+    if (hit) return hit;
   }
   for (const candidate of defaultList) {
     if (seen.has(candidate)) continue;
     seen.add(candidate);
     const hit = await probeDir(root, candidate, boundary);
-    if (hit) return { dir: hit, source: 'default' };
+    if (hit) return hit;
   }
-  return { dir: null, source: null };
+  return null;
 }
 
 async function probeExistingDirs(root, candidates, boundary = null) {
@@ -2178,82 +1981,28 @@ async function probeExistingDirs(root, candidates, boundary = null) {
 
 /**
  * Resolve side-channel directories for a project following the priority chain:
- * project.dirs explicit config -> docs/agents/issue-tracker.md -> default candidates.
+ * docs/agents/issue-tracker.md declarations -> default candidates.
+ * Per-project `dirs` mappings and task/progress directories are not part of the scan.
  * Shared by `projectCatalog` and `listProjectKnowledge`.
  */
-async function resolveProjectDirs(root, project, declaredDirs = null, boundary = null) {
+async function resolveProjectDirs(root, declaredDirs = null, boundary = null) {
   let declared = declaredDirs;
   if (!declared) {
     const trackerDoc = await readOptionalDoc(root, CONFIG_CHECK_FILES.tracker, boundary);
     declared = trackerDoc ? parseIssueTrackerDoc(trackerDoc).dirs : EMPTY_DECLARED_DIRS;
   }
-  const configured = project?.dirs && typeof project.dirs === 'object' ? project.dirs : {};
 
-  const [inboxRes, bugsRes, tasksRes] = await Promise.all([
-    resolveSingleDir(root, configured.inbox, declared.inbox, DEFAULT_INBOX_DIRS, boundary),
-    resolveSingleDir(root, configured.bugs, declared.bugs, DEFAULT_BUGS_DIRS, boundary),
-    resolveSingleDir(root, configured.tasks, declared.tasks, DEFAULT_TASKS_DIRS, boundary),
+  const [inbox, bugs, fromTrackerKnowledge] = await Promise.all([
+    resolveSingleDir(root, declared.inbox, DEFAULT_INBOX_DIRS, boundary),
+    resolveSingleDir(root, declared.bugs, DEFAULT_BUGS_DIRS, boundary),
+    probeExistingDirs(root, declared.knowledge, boundary),
   ]);
 
-  let tasksDir = tasksRes.dir;
-  let taskBoard = null;
-  if (tasksDir) {
-    if (tasksRes.source === 'tracker' && Array.isArray(declared.taskBoard) && declared.taskBoard.length) {
-      for (const boardPath of declared.taskBoard) {
-        const boardDir = path.posix.dirname(boardPath);
-        if (boardDir !== tasksDir) continue;
-        const hit = await probeFile(root, boardPath, boundary);
-        if (hit) {
-          taskBoard = hit;
-          break;
-        }
-      }
-    }
-    if (!taskBoard) {
-      for (const filename of TASK_BOARD_FILENAMES) {
-        const candidate = tasksDir === '.' ? filename : tasksDir + '/' + filename;
-        const hit = await probeFile(root, candidate, boundary);
-        if (hit) {
-          taskBoard = hit;
-          break;
-        }
-      }
-    }
-  }
+  const knowledge = fromTrackerKnowledge.length
+    ? fromTrackerKnowledge
+    : await probeExistingDirs(root, DEFAULT_KNOWLEDGE_DIRS, boundary);
 
-  const hasConfiguredTasks = typeof configured.tasks === 'string' && configured.tasks.trim() !== '';
-  if (!hasConfiguredTasks && !taskBoard && Array.isArray(declared.taskBoard) && declared.taskBoard.length) {
-    for (const boardPath of declared.taskBoard) {
-      const hit = await probeFile(root, boardPath, boundary);
-      if (hit) {
-        taskBoard = hit;
-        const boardDir = path.posix.dirname(hit);
-        if (!tasksDir && boardDir && boardDir !== '.') tasksDir = boardDir;
-        break;
-      }
-    }
-  }
-
-  let knowledge;
-  const configuredKnowledge = Array.isArray(configured.knowledge)
-    ? configured.knowledge.map(item => String(item ?? '').trim()).filter(Boolean)
-    : [];
-  if (configuredKnowledge.length) {
-    knowledge = await probeExistingDirs(root, configuredKnowledge, boundary);
-  } else {
-    const fromTracker = await probeExistingDirs(root, declared.knowledge, boundary);
-    knowledge = fromTracker.length
-      ? fromTracker
-      : await probeExistingDirs(root, DEFAULT_KNOWLEDGE_DIRS, boundary);
-  }
-
-  return {
-    inbox: inboxRes.dir,
-    bugs: bugsRes.dir,
-    tasks: tasksDir,
-    taskBoard,
-    knowledge,
-  };
+  return { inbox, bugs, knowledge };
 }
 
 /**
@@ -2489,6 +2238,8 @@ async function resolveConfiguredDocuments(root, documents, boundary) {
  * project-relative logical path.
  */
 export async function projectCatalog(project) {
+  // Legacy per-project `dirs` mappings are neither read nor forwarded to the UI.
+  const { dirs: _legacyDirs, ...registration } = project;
   try {
     await fs.access(project.root);
     const boundary = await resolveAuthorizedRoots(project.root, project.allowedLinks);
@@ -2505,7 +2256,7 @@ export async function projectCatalog(project) {
       : { trackerRoots: [], roadmaps: [], dirs: EMPTY_DECLARED_DIRS };
     const declaredDomain = domainDoc ? parseDomainDoc(domainDoc) : { domainFiles: [], adrDirs: [] };
     const statusMap = triageDoc ? parseTriageLabelsDoc(triageDoc) : null;
-    const resolvedDirs = await resolveProjectDirs(project.root, project, declaredTracker.dirs, boundary);
+    const resolvedDirs = await resolveProjectDirs(project.root, declaredTracker.dirs, boundary);
 
     const configuredRoots = Array.isArray(project.trackerRoots)
       ? project.trackerRoots.map(normalizeRelDir).filter(Boolean)
@@ -2574,7 +2325,6 @@ export async function projectCatalog(project) {
       'CONTEXT-MAP.md',
       'UBIQUITOUS_LANGUAGE.md',
       'docs/domain-model.md',
-      ...(resolvedDirs.taskBoard ? [resolvedDirs.taskBoard] : []),
       ...roadmaps,
       ...declaredDomain.domainFiles,
       ...walked.domainFiles,
@@ -2582,15 +2332,13 @@ export async function projectCatalog(project) {
       ...registeredDocuments,
     ].map(item => slash(String(item ?? '').trim()).replace(/^\.\//, '')).filter(Boolean);
 
-    const [otherList, inbox, bugs, outOfScope, taskBoardDoc, progressCensus, knowledgeEntries] = await Promise.all([
+    const [otherList, inbox, bugs, outOfScope, knowledgeEntries] = await Promise.all([
       Promise.all([...new Set(otherCandidates)].map(relative =>
         glossarySet.has(relative) ? glossaryDocument(project.root, relative, boundary) : document(project.root, relative, boundary),
       )).then(list => list.filter(Boolean)),
       scanTriageDir(project.root, resolvedDirs.inbox, { recursive: true }, boundary),
       scanTriageDir(project.root, resolvedDirs.bugs, { withStatus: true }, boundary),
       scanOutOfScope(project.root, boundary),
-      resolvedDirs.taskBoard ? readOptionalDoc(project.root, resolvedDirs.taskBoard, boundary) : null,
-      listProgressFiles(project.root, resolvedDirs.tasks, boundary),
       // The census stays shallow: direct children counted per resolved source directory, no file bodies.
       Promise.all(resolvedDirs.knowledge.map(async relative => ({
         source: knowledgeSourceId(relative),
@@ -2617,7 +2365,7 @@ export async function projectCatalog(project) {
       adrDirs: [...adrDirs],
       roadmaps: [...roadmaps],
       languageFiles: glossaryCandidates,
-      otherDocuments: otherCandidates.filter(rel => rel !== resolvedDirs.taskBoard),
+      otherDocuments: otherCandidates,
     }));
     const configCheck = buildConfigCheck({
       tracker: trackerDoc ? declaredTracker : null,
@@ -2629,16 +2377,6 @@ export async function projectCatalog(project) {
       existing: await reachable,
       blockedMounts: stopped,
     });
-    // The task board field exists only when the board file does, so its presence is the tab's display condition.
-    const taskBoard = taskBoardDoc === null || !resolvedDirs.taskBoard
-      ? null
-      : {
-          path: resolvedDirs.taskBoard,
-          ...parseTaskBoard(taskBoardDoc, { tasksDir: path.posix.dirname(resolvedDirs.taskBoard) }),
-        };
-    if (taskBoard) await enrichTaskBoardProgress(project.root, taskBoard, progressCensus, boundary);
-    // The progress file census exists only when the tasks directory holds at least one progress file.
-    const progressFiles = progressCensus.map(({ path: filePath, title, updated }) => ({ path: filePath, title, updated }));
     // Research tickets reuse the parsed exploration ticket records. The census exists
     // only when a research ticket or a source document does, so its presence is the
     // tab's display condition.
@@ -2653,17 +2391,19 @@ export async function projectCatalog(project) {
     const knowledge = researchTickets.length || knowledgeCount || logCount
       ? { tickets: researchTickets, knowledgeCount, logCount }
       : null;
+    const customOverlays = await readProjectCustomOverlays(project.root, { maxBytes: MAX_DOC_BYTES, boundary });
+    const overlayStates = await readProjectOverlayStates(project.root, { maxBytes: MAX_DOC_BYTES, boundary });
     return {
-      ...project, features, adrs, outOfScope, other, inbox, bugs, configCheck, resolvedDirs,
-      ...(taskBoard ? { taskBoard } : {}),
-      ...(progressFiles.length ? { progressFiles } : {}),
+      ...registration, features, adrs, outOfScope, other, inbox, bugs, configCheck, resolvedDirs,
       // The glossary field exists only when at least one language file does, so its presence is the tab's display condition.
       ...(glossaryFiles.length ? { glossaryFiles } : {}),
       ...(knowledge ? { knowledge } : {}),
+      ...(customOverlays?.definitions?.length || customOverlays?.diagnostics?.length ? { customOverlays } : {}),
+      ...(overlayStates?.states?.size || overlayStates?.errors?.size || overlayStates?.diagnostics?.length ? { overlayStates } : {}),
     };
   } catch (error) {
     return {
-      ...project,
+      ...registration,
       features: [],
       adrs: [],
       outOfScope: [],
@@ -2888,7 +2628,7 @@ export async function listProjectKnowledge(project, { maxFiles = 500 } = {}) {
     throw new Error('项目目录不存在');
   }
   const fileLimit = Math.max(0, Number.isFinite(maxFiles) ? Math.floor(maxFiles) : 500);
-  const resolvedDirs = await resolveProjectDirs(project.root, project, null, boundary);
+  const resolvedDirs = await resolveProjectDirs(project.root, null, boundary);
   const files = [];
   let truncated = false;
   for (const relative of resolvedDirs.knowledge) {

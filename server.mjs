@@ -1,5 +1,4 @@
 import { createServer } from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { changeConfig, createRouter, localeFromAcceptLanguage, localizeBackendError, parseDefaultProjects, readConfig, securityHeaders, upsertProject } from './routes.mjs';
@@ -41,11 +40,6 @@ export function createDeckServer({
     skillRoot,
     defaultProjectsEnv,
     assetRoot: path.join(moduleAppRoot, 'public'),
-    // Browser mode keeps the ticket overlay beside its own local config, under
-    // the same ignore rule, and stores local read-only overlay files in the
-    // system temp folder instead of polluting the checkout root.
-    ticketOverlayPath: path.join(moduleAppRoot, 'deck.local.ticket-overlay.json'),
-    localOverlaysDir: path.join(os.tmpdir(), 'matt-deck-overlays'),
   });
   const server = createServer(async (request, response) => {
     const activePort = server.address()?.port ?? port;

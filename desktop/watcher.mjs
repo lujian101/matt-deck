@@ -5,7 +5,6 @@ import {
   DEFAULT_BUGS_DIRS,
   DEFAULT_INBOX_DIRS,
   DEFAULT_KNOWLEDGE_DIRS,
-  DEFAULT_TASKS_DIRS,
   discoverFeatureWatchDirs,
   expandWildcardPaths,
   fileInside,
@@ -20,7 +19,7 @@ import {
 import { readConfig } from '../routes.mjs';
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.desktop-data', 'release', 'dist', 'build', 'out', 'target']);
-const ACCEPT_TEMP_FILE = /^\.matt-accept-.+\.tmp$/;
+const ACCEPT_TEMP_FILE = /^\.matt-(?:accept|overlay)-.+\.tmp$/;
 const WATCH_CONFIG_DOCS = /^(?:.*\/)?agents\/(?:issue-tracker|domain)\.md$/i;
 
 function pathKey(value) {
@@ -67,7 +66,8 @@ function normalizeWatchRel(raw) {
  * itself is watched shallowly by the caller; this returns the recursive
  * documentation directories only: tracker roots (`.scratch` and custom
  * `trackerRoots`), `docs` (including `docs/adr` and `docs/agents`) and the
- * resolved inbox/bugs/tasks/knowledge directories.
+ * resolved inbox/bugs/knowledge directories. Custom per-project `dirs` and
+ * task/progress directories are not watched.
  *
  * Pure apart from the injected `isDirectory` predicate: unrelated trees such as
  * `node_modules`, `.git`, `dist` and `build` are never returned, so Linux
@@ -102,7 +102,6 @@ export function computeWatchTargets({
   const declared = parseIssueTrackerDoc(trackerDoc);
   const declaredDirs = declared.dirs ?? {};
   const declaredDomain = parseDomainDoc(domainDoc);
-  const configured = project?.dirs && typeof project.dirs === 'object' ? project.dirs : {};
 
   const candidates = new Set();
   const add = raw => {
@@ -124,10 +123,10 @@ export function computeWatchTargets({
 
   add('docs');
   for (const rel of declaredDomain.adrDirs ?? []) add(rel);
+  if (isDir('.matt-deck')) add('.matt-deck');
+  else add('.matt-deck/overlays');
 
-  const resolveSingle = (configuredRaw, declaredList, defaultList) => {
-    const explicit = typeof configuredRaw === 'string' ? normalizeWatchRel(configuredRaw) : null;
-    if (explicit) return isDir(explicit) ? explicit : null;
+  const resolveSingle = (declaredList, defaultList) => {
     for (const raw of [...(declaredList ?? []), ...defaultList]) {
       const rel = normalizeWatchRel(raw);
       if (rel && isDir(rel)) return rel;
@@ -135,29 +134,14 @@ export function computeWatchTargets({
     return null;
   };
 
-  add(resolveSingle(configured.inbox, declaredDirs.inbox, DEFAULT_INBOX_DIRS));
-  add(resolveSingle(configured.bugs, declaredDirs.bugs, DEFAULT_BUGS_DIRS));
-  add(resolveSingle(configured.tasks, declaredDirs.tasks, DEFAULT_TASKS_DIRS));
+  add(resolveSingle(declaredDirs.inbox, DEFAULT_INBOX_DIRS));
+  add(resolveSingle(declaredDirs.bugs, DEFAULT_BUGS_DIRS));
 
-  for (const board of declaredDirs.taskBoard ?? []) {
-    const rel = normalizeWatchRel(board);
-    if (!rel) continue;
-    const parent = path.posix.dirname(rel);
-    if (parent && parent !== '.') add(parent);
-  }
-
-  const configuredKnowledge = Array.isArray(configured.knowledge)
-    ? configured.knowledge.map(normalizeWatchRel).filter(Boolean)
-    : [];
-  if (configuredKnowledge.length) {
-    for (const rel of configuredKnowledge) add(rel);
-  } else {
-    const fromTracker = (declaredDirs.knowledge ?? []).map(normalizeWatchRel).filter(Boolean).filter(isDir);
-    const knowledge = fromTracker.length
-      ? fromTracker
-      : DEFAULT_KNOWLEDGE_DIRS.map(normalizeWatchRel).filter(Boolean).filter(isDir);
-    for (const rel of knowledge) add(rel);
-  }
+  const fromTracker = (declaredDirs.knowledge ?? []).map(normalizeWatchRel).filter(Boolean).filter(isDir);
+  const knowledge = fromTracker.length
+    ? fromTracker
+    : DEFAULT_KNOWLEDGE_DIRS.map(normalizeWatchRel).filter(Boolean).filter(isDir);
+  for (const rel of knowledge) add(rel);
 
   const sorted = [...candidates].sort((a, b) => a.length - b.length || a.localeCompare(b));
   const kept = [];
@@ -211,7 +195,7 @@ export function createProjectsWatcher({
   configPath,
   appRoot,
   defaultProjectsEnv,
-  localOverlaysDir = '',
+  userOverlaysDir = '',
   onProjectsChanged,
   debounceMs = 600,
   readConfigImpl,
@@ -223,7 +207,8 @@ export function createProjectsWatcher({
   const configBase = path.basename(configFile);
   const projectWatchers = new Map();
   let configWatcher = null;
-  let localOverlaysWatcher = null;
+  let userOverlaysWatcher = null;
+  let userOverlaysParentWatcher = null;
   let timer = null;
   let closed = false;
   let syncChain = Promise.resolve();
@@ -421,30 +406,62 @@ export function createProjectsWatcher({
     return { orderOnlyChange };
   }
 
-  function watchLocalOverlaysDir() {
-    if (!localOverlaysDir || localOverlaysWatcher || closed) return;
-    const resolved = path.resolve(localOverlaysDir);
-    if (!fs.existsSync(resolved)) return;
+  function watchUserOverlaysDir() {
+    if (!userOverlaysDir || userOverlaysWatcher || closed) return;
+    const resolved = path.resolve(userOverlaysDir);
+    if (fs.existsSync(resolved)) {
+      if (userOverlaysParentWatcher) {
+        closeWatcher(userOverlaysParentWatcher);
+        userOverlaysParentWatcher = null;
+      }
+      try {
+        userOverlaysWatcher = watchImpl(resolved, { recursive: true }, (_eventType, filename) => {
+          if (closed || isIgnoredChange(filename)) return;
+          scheduleNotify();
+        });
+        userOverlaysWatcher.on?.('error', () => {
+          if (userOverlaysWatcher) closeWatcher(userOverlaysWatcher);
+          userOverlaysWatcher = null;
+        });
+      } catch {
+        userOverlaysWatcher = null;
+      }
+      return;
+    }
+    if (userOverlaysParentWatcher) return;
+    // Observe only the next missing component, never the entire home tree.
+    const meta = path.dirname(resolved);
+    const next = fs.existsSync(meta) ? resolved : meta;
+    const parent = path.dirname(next);
+    const base = path.basename(next);
+    if (!parent || parent === resolved || !fs.existsSync(parent)) return;
     try {
-      localOverlaysWatcher = watchImpl(resolved, { recursive: true }, (_eventType, filename) => {
-        if (closed || isIgnoredChange(filename)) return;
+      const pending = watchImpl(parent, { recursive: false }, (_eventType, filename) => {
+        if (closed || userOverlaysParentWatcher !== pending) return;
+        if (filename !== null && filename !== undefined && filename !== ''
+            && !sameFilename(path.basename(String(filename)), base)) return;
+        userOverlaysParentWatcher = null;
+        closeWatcher(pending);
+        void queueSync();
         scheduleNotify();
       });
-      localOverlaysWatcher.on?.('error', () => {
-        if (localOverlaysWatcher) closeWatcher(localOverlaysWatcher);
-        localOverlaysWatcher = null;
+      userOverlaysParentWatcher = pending;
+      pending.on?.('error', () => {
+        if (userOverlaysParentWatcher !== pending) return;
+        closeWatcher(pending);
+        userOverlaysParentWatcher = null;
       });
     } catch {
-      localOverlaysWatcher = null;
+      userOverlaysParentWatcher = null;
     }
   }
 
   function queueSync() {
     syncChain = syncChain.then(async () => {
-      watchLocalOverlaysDir();
+      watchUserOverlaysDir();
       return syncProjects();
     }, async () => {
-      watchLocalOverlaysDir();
+      watchUserOverlaysDir();
       return syncProjects();
     });
     return syncChain;
@@ -471,14 +488,18 @@ export function createProjectsWatcher({
       closeWatcher(configWatcher);
       configWatcher = null;
     }
-    if (localOverlaysWatcher) {
-      closeWatcher(localOverlaysWatcher);
-      localOverlaysWatcher = null;
+    if (userOverlaysWatcher) {
+      closeWatcher(userOverlaysWatcher);
+      userOverlaysWatcher = null;
+    }
+    if (userOverlaysParentWatcher) {
+      closeWatcher(userOverlaysParentWatcher);
+      userOverlaysParentWatcher = null;
     }
   }
 
   watchConfigDir();
-  watchLocalOverlaysDir();
+  watchUserOverlaysDir();
   const ready = queueSync();
   return { close, refresh: queueSync, observeCatalog, ready };
 }

@@ -11,8 +11,6 @@ import {
   crossSourceLabel,
   issueStatusMeta,
   issueTypeMeta,
-  TASK_STATUSES,
-  taskStatusMeta,
 } from '../public/graph.mjs';
 import { getLocale, setLocale } from '../public/i18n.mjs';
 
@@ -184,6 +182,7 @@ test('issueStatusMeta matches expected labels and tones', () => {
   assert.deepEqual(issueStatusMeta(makeIssue(1, { active: true })), { label: '推进中', tone: 'blue' });
   assert.deepEqual(issueStatusMeta(makeIssue(1, { active: true, status: 'claimed' })), { label: '已领取', tone: 'blue' });
   assert.deepEqual(issueStatusMeta(makeIssue(1, { progressing: true })), { label: '已记录进展', tone: 'blue' });
+  assert.deepEqual(issueStatusMeta(makeIssue(1, { hasImplementationRecord: true })), { label: '状态待核对', tone: 'amber' });
   assert.deepEqual(issueStatusMeta(makeIssue(1, { actionable: true })), { label: '可开工', tone: 'cyan' });
   assert.deepEqual(
     issueStatusMeta(makeIssue(1, { status: 'open', canonicalStatus: 'needs-triage', ready: false }), { open: '待推进', 'needs-triage': '待分流' }),
@@ -197,21 +196,6 @@ test('issueStatusMeta matches expected labels and tones', () => {
     issueStatusMeta(makeIssue(1, { status: '', cancelled: true })),
     { label: '已取消', tone: '' },
   );
-});
-
-test('task statuses share one ordered table of labels and tones, and an unknown status reads as unmarked', () => {
-  assert.deepEqual(TASK_STATUSES.map(({ id, label, tone }) => [id, label, tone]), [
-    ['not-started', '待开始', 'red'],
-    ['in-progress', '开发中', 'amber'],
-    ['paused', '暂停', 'purple'],
-    ['done', '已完成', 'green'],
-    ['cancelled', '已取消', ''],
-    ['unmarked', '未标注', ''],
-  ]);
-  for (const { id } of TASK_STATUSES) assert.equal(taskStatusMeta(id).id, id);
-  for (const unknown of ['awaiting-review', '', undefined, null]) {
-    assert.equal(taskStatusMeta(unknown).id, 'unmarked', String(unknown) + ' reads as unmarked');
-  }
 });
 
 test('clampZoom handles valid values, bounds, negative values, and non-finite inputs', () => {
@@ -318,16 +302,6 @@ test('English mode localizes status meta, live task statuses, exploration types,
   assert.deepEqual(issueStatusMeta(makeIssue(1, { cyclic: true })), { label: 'Check dependencies', tone: 'amber' });
   assert.deepEqual(issueStatusMeta(makeIssue(1, { actionable: true })), { label: 'Ready to start', tone: 'cyan' });
 
-  assert.deepEqual(TASK_STATUSES.map(({ id, label, tone }) => [id, label, tone]), [
-    ['not-started', 'Not started', 'red'],
-    ['in-progress', 'In development', 'amber'],
-    ['paused', 'Paused', 'purple'],
-    ['done', 'Done', 'green'],
-    ['cancelled', 'Cancelled', ''],
-    ['unmarked', 'Unmarked', ''],
-  ]);
-  assert.equal(taskStatusMeta('unknown').label, 'Unmarked');
-
   const research = issueTypeMeta('Research');
   assert.equal(research.label, 'Research');
   assert.equal(research.division, 'Background capable');
@@ -351,6 +325,5 @@ test('English mode localizes status meta, live task statuses, exploration types,
   assert.equal(cross[0].blockerStatus.label, 'Resolved');
 
   setLocale('zh-CN');
-  assert.equal(TASK_STATUSES[0].label, '待开始');
   assert.equal(crossSourceLabel(makeIssue(1, { kind: 'exploration', type: 'research' })), '来自探索票 · 调研');
 });

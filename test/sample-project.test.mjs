@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { parseTriageLabelsDoc, projectCatalog } from '../catalog.mjs';
+import { listProjectDocuments, parseTriageLabelsDoc, projectCatalog } from '../catalog.mjs';
 import { createSampleProject } from './support/sample-project.mjs';
 
 const tempDirs = [];
@@ -150,7 +150,7 @@ describe('projectCatalog on real-format sample projects', () => {
     assert.equal(ticket(issues, '6').ready, false);
   });
 
-  it('full: reads inbox items, bugs, the ADR, language files and the task board', async () => {
+  it('full: reads inbox items, bugs, the ADR and language files', async () => {
     const catalog = await projectCatalog({ id: 'p1', name: 'P1', root: await makeSample('full') });
 
     assert.deepEqual(catalog.inbox.map(item => item.title).sort(), ['导出逾期名单报表', '支持离线登记预约']);
@@ -170,58 +170,20 @@ describe('projectCatalog on real-format sample projects', () => {
         'GLOSSARY.md': '通用语言表',
         'CONTEXT.md': '领域上下文',
         'UBIQUITOUS_LANGUAGE.md': '通用语言',
-        '.agentic-dev/tasks/_taskboard.md': '任务面板',
       },
     );
   });
 
-  it('full: attaches the parsed task board with its seven task rows in board order', async () => {
-    const catalog = await projectCatalog({ id: 'p1', name: 'P1', root: await makeSample('full') });
-    assert.deepEqual(catalog.taskBoard, {
-      path: '.agentic-dev/tasks/_taskboard.md',
-      recognized: true,
-      rows: [
-        {
-          title: '支持图书预约', module: 'circulation', status: 'not-started', note: '待开始', updated: '2026-11-28',
-          progressPath: '.agentic-dev/tasks/reservation/progress.md',
-          progress: {
-            path: '.agentic-dev/tasks/reservation/progress.md', title: '支持图书预约进度',
-            updated: '2026-11-28', status: 'active', next: '按规格拆分实施票并核对前置依赖',
-          },
-        },
-        {
-          title: '支持到期前续借', module: 'circulation', status: 'in-progress', note: '开发中（下一步：补齐续借次数校验）', updated: '2026-11-27',
-          progressPath: '.agentic-dev/tasks/renewal/progress.md',
-          progress: { path: '.agentic-dev/tasks/renewal/progress.md', title: '支持到期前续借进度', updated: '2026-11-27', status: 'active', next: '' },
-        },
-        {
-          title: '上线逾期提醒（短信渠道）', module: 'notification', status: 'paused', note: '暂停（进度；等待短信通道配额确认）', updated: '2026-11-26',
-          progressPath: '.agentic-dev/tasks/overdue-reminder/progress.md',
-          progress: { path: '.agentic-dev/tasks/overdue-reminder/progress.md', title: '上线逾期提醒进度', updated: '2026-11-26', status: 'active', next: '' },
-        },
-        {
-          title: '归还日期按闭馆时间顺延', module: 'circulation', status: 'done', note: '已完成（规格验收通过）', updated: '2026-11-20',
-          progressPath: '.agentic-dev/tasks/return-date/progress.md',
-          progress: { path: '.agentic-dev/tasks/return-date/progress.md', title: '归还日期按闭馆时间顺延进度', updated: '2026-11-20', status: 'active', next: '' },
-        },
-        { title: '导出逾期名单报表', module: 'report', status: 'in-progress', note: '待验收（待流通组现场确认）', updated: '2026-11-17', progressPath: '' },
-        { title: '借阅记录检索提速', module: 'search', status: 'unmarked', note: '排期中', updated: '2026-11-15', progressPath: '' },
-        { title: '对账脚本接入定时任务（待运维确认）', module: 'ops', status: 'cancelled', note: '已取消', updated: '2026-11-12', progressPath: '' },
-      ],
-    });
-    // The board stays a listed document, so the project docs tree keeps showing it.
-    assert.ok(catalog.other.some(item => item.path === '.agentic-dev/tasks/_taskboard.md'));
-  });
-
-  it('full: lists the progress files of the tasks directory with their metadata', async () => {
-    const catalog = await projectCatalog({ id: 'p1', name: 'P1', root: await makeSample('full') });
-    assert.deepEqual(catalog.progressFiles, [
-      { path: '.agentic-dev/tasks/card-loss/progress.md', title: '支持读者证挂失进度', updated: '2026-11-15' },
-      { path: '.agentic-dev/tasks/overdue-reminder/progress.md', title: '上线逾期提醒进度', updated: '2026-11-26' },
-      { path: '.agentic-dev/tasks/renewal/progress.md', title: '支持到期前续借进度', updated: '2026-11-27' },
-      { path: '.agentic-dev/tasks/reservation/progress.md', title: '支持图书预约进度', updated: '2026-11-28' },
-      { path: '.agentic-dev/tasks/return-date/progress.md', title: '归还日期按闭馆时间顺延进度', updated: '2026-11-20' },
-    ]);
+  it('full: leaves task board and progress files on disk out of special parsing and tracking', async () => {
+    const root = await makeSample('full');
+    const catalog = await projectCatalog({ id: 'p1', name: 'P1', root });
+    assert.equal('taskBoard' in catalog, false, 'no taskBoard field is attached');
+    assert.equal('progressFiles' in catalog, false, 'no progressFiles census is attached');
+    assert.deepEqual(Object.keys(catalog.resolvedDirs).sort(), ['bugs', 'inbox', 'knowledge']);
+    // The files remain ordinary Markdown documents in the full document tree.
+    const docs = await listProjectDocuments({ id: 'p1', root });
+    assert.ok(docs.files.some(file => file.path === '.agentic-dev/tasks/_taskboard.md'));
+    assert.ok(docs.files.some(file => file.path === '.agentic-dev/tasks/reservation/progress.md'));
   });
 
   it('full: parses the three language files into glossary records, one per layout', async () => {
@@ -328,59 +290,27 @@ describe('projectCatalog on real-format sample projects', () => {
     assert.deepEqual(catalog.knowledge, { tickets: [], knowledgeCount: 1, logCount: 0 });
   });
 
-  it('marks a missing progress file, follows directory and plain-document links, and clears the rest', async () => {
+  it('ignores legacy project.dirs mappings and task/progress files on custom folders', async () => {
     const base = await fs.mkdtemp(path.join(os.tmpdir(), 'matt-deck-task-progress-'));
     tempDirs.push(base);
     const root = path.join(base, 'project');
-    await fs.mkdir(path.join(root, '.agentic-dev/tasks/has-dir'), { recursive: true });
-    await fs.mkdir(path.join(root, '.agentic-dev/tasks/empty-dir'), { recursive: true });
-    await fs.mkdir(path.join(root, '.agentic-dev/tasks/no-meta'), { recursive: true });
-    await fs.writeFile(path.join(root, '.agentic-dev/tasks/has-dir/progress.md'), '---\ntitle: 目录型进度\nupdated: 2026-11-30\n---\n\n# 目录型进度\n', 'utf8');
-    await fs.writeFile(path.join(root, '.agentic-dev/tasks/no-meta/progress.md'), '# 无元信息进度\n', 'utf8');
-    await fs.writeFile(path.join(root, '.agentic-dev/tasks/notes.md'), '# 提醒服务笔记\n', 'utf8');
-    await fs.writeFile(path.join(root, '.agentic-dev/tasks/_taskboard.md'), [
-      '# 任务面板',
-      '',
-      '| 任务 | 状态 |',
-      '|------|------|',
-      '| [[tasks/gone/progress\\|缺失的进度]] | 🔴待开始 |',
-      '| [缺失的标准链接](gone-standard/progress.md) | 🔴待开始 |',
-      '| [[has-dir|目录入口]] | 🟡开发中 |',
-      '| [[notes|普通文档]] | 🟡开发中 |',
-      '| [[empty-dir|空目录]] | 🟡开发中 |',
-      '| [[specs/pending|不存在的普通文档]] | 🟡开发中 |',
-    ].join('\n'), 'utf8');
+    await fs.mkdir(path.join(root, 'custom-wiki'), { recursive: true });
+    await fs.mkdir(path.join(root, 'custom-tasks'), { recursive: true });
+    await fs.writeFile(path.join(root, 'custom-wiki', 'note.md'), '# 自定义知识目录笔记\n', 'utf8');
+    await fs.writeFile(path.join(root, 'custom-tasks', '_taskboard.md'), '| 任务 | 状态 |\n|---|---|\n| 甲 | 🔴待开始 |\n', 'utf8');
+    await fs.writeFile(path.join(root, 'custom-tasks', 'progress.md'), '# 总进度\n', 'utf8');
 
-    const catalog = await projectCatalog({ id: 'p1', name: 'P1', root });
-    const rows = catalog.taskBoard.rows;
-    // A link named progress.md that is not on disk stays on the row, marked missing.
-    assert.equal(rows[0].progressPath, '.agentic-dev/tasks/gone/progress.md');
-    assert.deepEqual(rows[0].progress, { path: '.agentic-dev/tasks/gone/progress.md', missing: true });
-    assert.deepEqual(rows[1].progress, { path: '.agentic-dev/tasks/gone-standard/progress.md', missing: true });
-    // A directory target is followed to the progress.md inside it.
-    assert.equal(rows[2].progressPath, '.agentic-dev/tasks/has-dir/progress.md');
-    assert.deepEqual(rows[2].progress, {
-      path: '.agentic-dev/tasks/has-dir/progress.md', title: '目录型进度', updated: '2026-11-30', status: '', next: '',
+    const catalog = await projectCatalog({
+      id: 'p1',
+      name: 'P1',
+      root,
+      dirs: { tasks: 'custom-tasks', knowledge: ['custom-wiki'] },
     });
-    // A link that exists as a file counts as an entry whatever its name.
-    assert.equal(rows[3].progressPath, '.agentic-dev/tasks/notes.md');
-    assert.equal(rows[3].progress.title, 'notes');
-    // A directory without a progress.md and a document that is not on disk are not entries.
-    assert.equal(rows[4].progressPath, '');
-    assert.equal('progress' in rows[4], false);
-    assert.equal(rows[5].progressPath, '');
-    assert.equal('progress' in rows[5], false);
-
-    // The progress file census reads only the first-level task directories; a file without
-    // frontmatter falls back to its directory name and the file's modification date.
-    assert.deepEqual(
-      catalog.progressFiles.map(item => [item.path, item.title]),
-      [
-        ['.agentic-dev/tasks/has-dir/progress.md', '目录型进度'],
-        ['.agentic-dev/tasks/no-meta/progress.md', 'no-meta'],
-      ],
-    );
-    assert.match(catalog.progressFiles[1].updated, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal('dirs' in catalog, false, 'legacy dirs are not echoed');
+    assert.equal('taskBoard' in catalog, false);
+    assert.equal('progressFiles' in catalog, false);
+    assert.equal(catalog.resolvedDirs.inbox, null);
+    assert.ok(!catalog.resolvedDirs.knowledge.includes('custom-wiki'), 'custom-wiki is not a default candidate');
   });
 
   it('full: triage table maps a local status word for each of the five roles', async () => {
@@ -519,7 +449,7 @@ describe('projectCatalog on real-format sample projects', () => {
     );
   });
 
-  it('unrecognized: reads the milestone-only task board and the prose language file as plain documents', async () => {
+  it('unrecognized: leaves milestone tables and unrecognised language files out of special task parsing', async () => {
     const catalog = await projectCatalog({ id: 'p3', name: 'P3', root: await makeSample('unrecognized') });
     assert.equal(catalog.error, undefined);
     assert.deepEqual(catalog.features, []);
@@ -528,11 +458,9 @@ describe('projectCatalog on real-format sample projects', () => {
     assert.deepEqual(catalog.bugs, []);
     assert.deepEqual(
       Object.fromEntries(catalog.other.map(item => [item.path, item.name])),
-      { 'GLOSSARY.md': '通用语言表', '.agentic-dev/tasks/_taskboard.md': '任务面板' },
+      { 'GLOSSARY.md': '通用语言表' },
     );
-    // The board file exists, but its milestone table is not a task table.
-    assert.deepEqual(catalog.taskBoard, { path: '.agentic-dev/tasks/_taskboard.md', recognized: false, rows: [] });
-    // No progress file under the tasks directory: the census field stays absent.
+    assert.equal('taskBoard' in catalog, false);
     assert.equal('progressFiles' in catalog, false);
   });
 });

@@ -15,9 +15,10 @@ import { getLocale, t } from '../public/i18n.mjs';
 import { resolveAutoCheckUpdates, updatesDirFor } from './store.mjs';
 
 const DEFAULT_STARTUP_DELAY_MS = 8_000;
-const DEFAULT_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_INTERVAL_MS = 4 * 60 * 60 * 1000;
+const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_INSTALLER_AGE_MS = 14 * 24 * 60 * 60 * 1000;
-const PROGRESS_EMIT_INTERVAL_MS = 120;
+const PROGRESS_EMIT_INTERVAL_MS = 250;
 const VERSION_IN_FILENAME_PATTERN = /(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)/;
 
 /**
@@ -300,8 +301,14 @@ export function createAppUpdater({
         'User-Agent': `matt-deck/${currentVersion}`,
         ...(String(env?.GITHUB_TOKEN ?? '').trim() ? { Authorization: `Bearer ${String(env.GITHUB_TOKEN).trim()}` } : {}),
       };
+      const reqController = new AbortController();
+      const onParentAbort = () => reqController.abort();
+      if (signal?.aborted) reqController.abort();
+      else signal?.addEventListener?.('abort', onParentAbort, { once: true });
+      const timer = setTimeout(() => reqController.abort(), DEFAULT_FETCH_TIMEOUT_MS);
+      timer.unref?.();
       try {
-        const response = await fetchImpl(checksumAsset.url, { headers, signal });
+        const response = await fetchImpl(checksumAsset.url, { headers, signal: reqController.signal });
         if (response?.ok) {
           const finalUrl = response.url || checksumAsset.url;
           if (!isAllowedGitHubUrl(finalUrl)) {
@@ -312,6 +319,9 @@ export function createAppUpdater({
       } catch (err) {
         if (signal?.aborted) throw err;
         // Fall back to release body checksums when the standalone file cannot be fetched.
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener?.('abort', onParentAbort);
       }
     }
     return resolveAssetChecksum({
@@ -645,6 +655,16 @@ export function createAppUpdater({
     intervalTimer.unref?.();
   }
 
+  function checkIfStale() {
+    if (disposed || !packaged || !autoCheckEnabled()) return null;
+    if (status === 'checking' || status === 'downloading' || status === 'verifying' || status === 'installing') {
+      return null;
+    }
+    const lastMs = lastCheckedAt ? Date.parse(lastCheckedAt) : NaN;
+    if (Number.isFinite(lastMs) && (now() - lastMs) < intervalMs) return null;
+    return checkForUpdates({ manual: false });
+  }
+
   function cleanup() {
     return cleanupOldInstallers({ updatesDir, currentVersion, now });
   }
@@ -661,6 +681,7 @@ export function createAppUpdater({
   return {
     getState,
     checkForUpdates,
+    checkIfStale,
     downloadUpdate,
     cancelDownload,
     installUpdate,

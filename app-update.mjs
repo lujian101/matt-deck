@@ -264,6 +264,7 @@ export async function checkLatestRelease({
   token = process.env.GITHUB_TOKEN,
   locale,
   now = () => Date.now(),
+  timeoutMs = 15_000,
 } = {}) {
   const resolvedLocale = normalizeLocale(locale) || getLocale();
   const checkedAt = new Date(now()).toISOString();
@@ -274,17 +275,27 @@ export async function checkLatestRelease({
     ...(tokenValue ? { Authorization: `Bearer ${tokenValue}` } : {}),
   };
 
+  const controller = new AbortController();
+  const timer = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? setTimeout(() => controller.abort(), timeoutMs)
+    : null;
+  timer?.unref?.();
+
   let response;
   try {
-    response = await fetchImpl(APP_RELEASES_API_URL, { headers });
+    response = await fetchImpl(APP_RELEASES_API_URL, { headers, signal: controller.signal });
   } catch (error) {
     return {
       ok: false,
       currentVersion,
       releaseUrl: APP_RELEASES_PAGE_URL,
-      error: error?.message ? String(error.message) : t('backend.upstream.unreachable', undefined, resolvedLocale),
+      error: error?.name === 'AbortError'
+        ? t('backend.upstream.unreachable', undefined, resolvedLocale)
+        : (error?.message ? String(error.message) : t('backend.upstream.unreachable', undefined, resolvedLocale)),
       checkedAt,
     };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 
   if (!response?.ok) {

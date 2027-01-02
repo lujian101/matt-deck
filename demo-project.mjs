@@ -30,7 +30,7 @@ function chineseDemoFiles() {
 
 ## 项目概览
 
-这是一个由 Matt 工作台内置生成并登记的只读示例项目，用来展示规格、探索地图、实施票、关键决策、通用语言表、收件箱与缺陷以及任务进度如何组织。所有页面均由工作台读取本目录的 Markdown 文件生成。
+这是一个由 Matt 工作台内置生成并登记的只读示例项目，用来展示规格、探索地图、实施票、关键决策、通用语言表、收件箱、缺陷与知识调研如何组织。所有页面均由工作台读取本目录的 Markdown 文件生成。
 
 ## Agent skills
 
@@ -144,13 +144,13 @@ function chineseDemoFiles() {
 
 人工验收事项：在桌面版清单页执行一次导出，核对生成文件与页面清单条目一致后登记验收结论。
 `,
-    '.scratch/reading-list/overlays/sprint-plan.json': JSON.stringify({
+    '.matt-deck/overlays/sprint-plan.json': JSON.stringify({
       schemaVersion: 1,
       id: 'sprint-plan',
       label: '迭代排期',
       defaultEnabled: true,
       tickets: {
-        'issues/02-render-reading-list.md': {
+        '.scratch/reading-list/issues/02-render-reading-list.md': {
           active: { label: '本周重点', tone: 'info' },
           badges: [
             { label: 'P0', tone: 'danger' },
@@ -166,11 +166,11 @@ function chineseDemoFiles() {
                 { label: '目标窗口', value: '本周五前', tone: 'info' },
               ],
               list: ['先验证状态筛选与空清单兜底', '确认窄屏下不出现横向滚动'],
-              footnote: '由 .scratch/reading-list/overlays/sprint-plan.json 自动加载',
+              footnote: '由 .matt-deck/overlays/sprint-plan.json 自动加载',
             },
           ],
         },
-        'issues/03-export-reading-list.md': {
+        '.scratch/reading-list/issues/03-export-reading-list.md': {
           badges: [
             { label: '待现场核对', tone: 'warn' },
           ],
@@ -330,76 +330,6 @@ aliases: [本地搜索, 书目索引]
 - 清单条目量级在数千条以内时，内存索引即可满足交互延迟要求。
 - 关键词匹配优先覆盖书名与作者，避免首版引入重型检索依赖。
 `,
-    '.agentic-dev/tasks/_taskboard.md': `---
-title: 任务面板
-created: 2026-12-12
-updated: 2026-12-19
-type: task_plan
-tags: [meta]
-tier: 0
-status: active
-module: meta
-lifecycle: current
----
-
-# 任务面板
-
-> 状态：🔴待开始 / 🟡开发中 / 🟠暂停 / 🟢已完成(验证通过) / ⚫已取消
-> 「开发中」注明下一步；等待验收时注明验证动作及负责人。
-> 最后状态核对：2026-12-19
-
-| 状态 | 含义 |
-|------|------|
-| 🔴 | 待开始 |
-| 🟡 | 开发中 |
-| 🟠 | 暂停 |
-| 🟢 | 已完成（验证通过） |
-| ⚫ | 已取消 |
-
-| 任务 | 模块 | 状态 | 最后更新 |
-|------|------|------|---------|
-| **[[tasks/reading-list/progress\\|支持个人阅读清单]]** | books | 🟡开发中（下一步：完成阅读清单列表） | 2026-12-19 |
-| [[tasks/library-search/progress\\|摸清书目搜索的交互方向]] | discovery | 🟠暂停（等待搜索原型确认） | 2026-12-18 |
-`,
-    '.agentic-dev/tasks/reading-list/progress.md': `---
-title: 支持个人阅读清单进度
-created: 2026-12-12
-updated: 2026-12-19
-type: task_plan
-tags: [meta, reading-list]
-tier: 1
-status: active
-module: books
-lifecycle: current
----
-
-# 支持个人阅读清单进度
-
-- **当前阶段**：开发中——条目模型已交付，列表视图可开工，导出待人工验收。
-- **下一步**：完成阅读清单列表并核对导出结果。
-`,
-    '.agentic-dev/tasks/library-search/progress.md': `---
-title: 摸清书目搜索的交互方向进度
-created: 2026-12-14
-updated: 2026-12-18
-type: task_plan
-tags: [meta, library-search]
-tier: 1
-status: active
-module: discovery
-lifecycle: current
----
-
-# 摸清书目搜索的交互方向进度
-
-## 当前阶段
-
-调研与原型票已具备可探索条件，等待推敲排序规则。
-
-## 下一步
-
-完成搜索入口的交互原型后再比较排序规则。
-`,
   };
 }
 
@@ -409,7 +339,7 @@ function englishDemoFiles() {
 
 ## Project overview
 
-This is a read-only sample project generated and registered by Matt Deck to demonstrate how specs, exploration maps, implementation tickets, decisions, a glossary, inbox and bug records, and task progress fit together. Every page is built from the Markdown files in this folder.
+This is a read-only sample project generated and registered by Matt Deck to demonstrate how specs, exploration maps, implementation tickets, decisions, a glossary, inbox and bug records, and research notes fit together. Every page is built from the Markdown files in this folder.
 
 ## Agent skills
 
@@ -523,19 +453,19 @@ Provide a personal reading list in the app: readers can add books, mark reading 
 
 Manual check: export once from the desktop reading list view, confirm the generated file matches the on-screen entries, and record the acceptance result.
 `,
-    '.scratch/reading-list/overlays/sprint-plan.json': JSON.stringify({
+    '.matt-deck/overlays/sprint-plan.json': JSON.stringify({
       schemaVersion: 1,
       id: 'sprint-plan',
       label: 'Sprint Plan',
       defaultEnabled: true,
       tickets: {
-        'issues/02-render-reading-list.md': {
+        '.scratch/reading-list/issues/02-render-reading-list.md': {
           active: { label: 'This week', tone: 'info' },
           badges: [
             { label: 'P0', tone: 'danger' },
             { label: 'Est. 2h', tone: 'neutral' },
           ],
-          tooltipLines: ['Sample declarative overlay JSON — drop in overlays/ with zero code changes'],
+          tooltipLines: ['Sample declarative overlay JSON — drop in .matt-deck/overlays/ with zero code changes'],
           dockSections: [
             {
               title: 'Sprint Plan (Custom Overlay Sample)',
@@ -545,11 +475,11 @@ Manual check: export once from the desktop reading list view, confirm the genera
                 { label: 'Target', value: 'Before Friday', tone: 'info' },
               ],
               list: ['Verify status filter and empty-state copy', 'Confirm zero horizontal overflow on narrow viewports'],
-              footnote: 'Auto-discovered from .scratch/reading-list/overlays/sprint-plan.json',
+              footnote: 'Auto-discovered from .matt-deck/overlays/sprint-plan.json',
             },
           ],
         },
-        'issues/03-export-reading-list.md': {
+        '.scratch/reading-list/issues/03-export-reading-list.md': {
           badges: [
             { label: 'Manual check', tone: 'warn' },
           ],
@@ -709,76 +639,6 @@ aliases: [local search, book index]
 - For lists of a few thousand entries, an in-memory index meets interactive latency targets.
 - Keyword matching covers title and author first, avoiding heavy search dependencies in v1.
 `,
-    '.agentic-dev/tasks/_taskboard.md': `---
-title: Task board
-created: 2026-12-12
-updated: 2026-12-19
-type: task_plan
-tags: [meta]
-tier: 0
-status: active
-module: meta
-lifecycle: current
----
-
-# Task board
-
-> Status: 🔴 Not started / 🟡 In progress / 🟠 Paused / 🟢 Done (verified) / ⚫ Cancelled
-> "In progress" notes the next step; when waiting for acceptance, note the verification action and owner.
-> Last status check: 2026-12-19
-
-| Dot | Meaning |
-|------|------|
-| 🔴 | Not started |
-| 🟡 | In progress |
-| 🟠 | Paused |
-| 🟢 | Done (verified) |
-| ⚫ | Cancelled |
-
-| Task | Module | Status | Last Updated |
-|------|------|------|---------|
-| **[[tasks/reading-list/progress\\|Personal reading list]]** | books | 🟡 In progress (next: build the reading list view) | 2026-12-19 |
-| [[tasks/library-search/progress\\|Explore book search interaction directions]] | discovery | 🟠 Paused (waiting for search prototype) | 2026-12-18 |
-`,
-    '.agentic-dev/tasks/reading-list/progress.md': `---
-title: Personal reading list progress
-created: 2026-12-12
-updated: 2026-12-19
-type: task_plan
-tags: [meta, reading-list]
-tier: 1
-status: active
-module: books
-lifecycle: current
----
-
-# Personal reading list progress
-
-- **Stage:** In development — the item model is delivered, the list view is ready to start, and export awaits human acceptance.
-- **Next step:** Build the reading list view and verify the exported file.
-`,
-    '.agentic-dev/tasks/library-search/progress.md': `---
-title: Book search exploration progress
-created: 2026-12-14
-updated: 2026-12-18
-type: task_plan
-tags: [meta, library-search]
-tier: 1
-status: active
-module: discovery
-lifecycle: current
----
-
-# Book search exploration progress
-
-## Stage
-
-Research and prototype tickets are ready to explore; ranking rules come next.
-
-## Next step
-
-Build the search entry prototype before comparing ranking rules.
-`,
   };
 }
 
@@ -805,8 +665,9 @@ async function readDemoManifest(target) {
  *
  * Idempotency & language switching:
  * - Same locale as the recorded manifest (or legacy zh-CN calls without a
- *   manifest): existing files are left untouched and only missing files are
- *   restored, respecting the read-only boundary.
+ *   manifest): existing template files are left untouched and only missing
+ *   ones are restored, while files a previous manifest recorded that the
+ *   template retired (such as task board and progress files) are pruned.
  * - Switching locale: demo-owned files are regenerated in the new language and
  *   any stale manifest files no longer in the tree are removed, so no
  *   old-language documents linger to confuse the catalog.
@@ -831,12 +692,21 @@ export async function materializeDemoProject(rootOrOptions, options = {}) {
   const switchingLocale = Boolean(manifest && manifest.locale !== locale);
   const pruneLegacy = !manifest && locale === 'en';
 
-  if (switchingLocale || pruneLegacy) {
-    const stale = new Set([...(manifest?.files ?? []), ...Object.keys(chineseDemoFiles()), ...Object.keys(englishDemoFiles())]);
-    for (const relative of stale) {
-      if (Object.prototype.hasOwnProperty.call(files, relative)) continue;
-      await fs.rm(path.join(target, relative), { force: true });
-    }
+  const retiredTemplateFiles = [
+    '.agentic-dev/tasks/_taskboard.md',
+    '.agentic-dev/tasks/reading-list/progress.md',
+    '.agentic-dev/tasks/library-search/progress.md',
+  ];
+  const stale = new Set([
+    ...(manifest?.files ?? []).filter(relative => !Object.prototype.hasOwnProperty.call(files, relative)),
+    ...retiredTemplateFiles,
+  ]);
+  for (const relative of stale) {
+    if (Object.prototype.hasOwnProperty.call(files, relative)) continue;
+    await fs.rm(path.join(target, relative), { force: true });
+  }
+  for (const sub of ['.agentic-dev/tasks/reading-list', '.agentic-dev/tasks/library-search', '.agentic-dev/tasks']) {
+    try { await fs.rmdir(path.join(target, sub)); } catch {}
   }
 
   for (const [relative, content] of Object.entries(files)) {

@@ -320,4 +320,43 @@ describe('desktop updater helpers and lifecycle', () => {
     assert.doesNotMatch(html, /\sstyle=/i);
     assert.doesNotMatch(html, /\son[a-z]+=/i);
   });
+
+  it('wires update click targets in app.js delegation and uses only defined CSS theme variables', async () => {
+    const appJs = await fs.readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+    const selectorLine = appJs.match(/event\.target\.closest\('(\[data-accept-ticket\][^']+)'\)/)?.[1] ?? '';
+    assert.ok(selectorLine.includes('[data-open-update]'), 'app.js delegates [data-open-update] clicks');
+    assert.ok(selectorLine.includes('[data-update-action]'), 'app.js delegates [data-update-action] clicks');
+
+    const styleCss = await fs.readFile(new URL('../public/style.css', import.meta.url), 'utf8');
+    assert.doesNotMatch(styleCss, /var\(--surface-2\)/, 'style.css must use --panel-2 instead of undefined --surface-2');
+    assert.doesNotMatch(styleCss, /var\(--ink\)/, 'style.css must use --text instead of undefined --ink');
+  });
+
+  it('runs stale background checks only after the 4-hour interval elapses', async () => {
+    const dataDir = await makeTempDir();
+    let clock = Date.parse('2026-12-28T00:00:00Z');
+    let calls = 0;
+    const updater = createAppUpdater({
+      currentVersion: '0.1.0',
+      packaged: true,
+      dataDir,
+      platform: 'win32',
+      arch: 'x64',
+      now: () => clock,
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response(JSON.stringify(makeReleasePayload([], '')), { status: 200 });
+      },
+    });
+    await updater.checkForUpdates({ manual: false });
+    assert.equal(calls, 1);
+
+    clock += 3 * 60 * 60 * 1000;
+    assert.equal(updater.checkIfStale(), null);
+    assert.equal(calls, 1);
+
+    clock += 60 * 60 * 1000;
+    await updater.checkIfStale();
+    assert.equal(calls, 2);
+  });
 });

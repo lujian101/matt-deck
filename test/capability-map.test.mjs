@@ -259,26 +259,28 @@ test('computeCapabilityCoverage handles empty, global-only, and mixed-project ar
     assert.equal(node.isLit, false);
     assert.match(node.coverageNote, /待接入工作台扫描/);
   }
-  // The research and delegation nodes no longer wait for the scan: unlit here, like any other scanned node without artifacts.
-  for (const scannedId of ['research', 'chief-of-staff']) {
-    assert.equal(mixed.byId.get(scannedId).pendingScan, false);
-    assert.match(mixed.byId.get(scannedId).coverageNote, /暂未在已登记项目中检测到对应产物/);
-  }
+  // The research node still waits for scanned artifacts; chief-of-staff is session-only.
+  assert.equal(mixed.byId.get('research').pendingScan, false);
+  assert.match(mixed.byId.get('research').coverageNote, /暂未在已登记项目中检测到对应产物/);
+  const cos = mixed.byId.get('chief-of-staff');
+  assert.equal(cos.supportStatus, 'session-only');
+  assert.equal(cos.pendingScan, false);
+  assert.equal(cos.isLit, false);
 });
 
-test('delegation node is visualized and lit by the task rows of a recognised task board', () => {
+test('delegation node is session-only and never lit by legacy task boards or progress files', () => {
   const node = getCapabilityNodes('zh-CN').find(item => item.id === 'chief-of-staff');
-  assert.equal(node.supportStatus, 'visualized');
-  assert.ok(node.supportLabel.startsWith('已可视化'));
-  assert.ok(node.supportLabel.includes('任务进度'));
+  assert.equal(node.supportStatus, 'session-only');
+  assert.ok(node.supportLabel.includes('不解析任务面板'));
 
-  const board = rows => ({ path: '.agentic-dev/tasks/_taskboard.md', recognized: rows.length > 0, rows });
   const bare = { features: [], adrs: [], other: [], inbox: [], bugs: [] };
   const coverage = computeCapabilityCoverage({
     projects: [
-      { id: 'tasks', name: '任务工程', ...bare, taskBoard: board([{ title: '甲' }, { title: '乙' }, { title: '丙' }]) },
-      // A board whose layout was not recognised has no task row to light the node.
-      { id: 'milestones', name: '里程碑工程', ...bare, taskBoard: board([]) },
+      {
+        id: 'legacy', name: '遗留进度工程', ...bare,
+        taskBoard: { path: '.agentic-dev/tasks/_taskboard.md', recognized: true, rows: [{ title: '甲' }] },
+        progressFiles: [{ path: '.agentic-dev/tasks/feat/progress.md', title: '进度' }],
+      },
       { id: 'none', name: '无面板工程', ...bare },
     ],
     skills: [],
@@ -286,43 +288,14 @@ test('delegation node is visualized and lit by the task rows of a recognised tas
   });
 
   const delegation = coverage.byId.get('chief-of-staff');
-  assert.equal(delegation.isLit, true);
-  assert.deepEqual(delegation.litProjects.map(project => project.id), ['tasks']);
-  assert.equal(delegation.artifactCount, 3, 'one artifact per task row');
-  assert.equal(delegation.coverageNote, '已点亮 1 个项目（3 项产物）');
-
-  // The node left the planned group, where only the automation workflow remains.
+  assert.equal(delegation.isLit, false);
+  assert.equal(delegation.litCount, 0);
+  assert.deepEqual(delegation.litProjects, []);
   assert.equal(coverage.summary.plannedCount, 1);
   assert.deepEqual(coverage.nodes.filter(item => item.supportStatus === 'planned').map(item => item.id), ['loop-me']);
-  assert.equal(coverage.summary.visualizedCount, 13);
+  assert.equal(coverage.summary.visualizedCount, 12);
   assert.equal(coverage.summary.partialCount, 0);
   assert.equal(coverage.summary.supportedCount, coverage.summary.visualizedCount + coverage.summary.partialCount);
-});
-
-test('delegation node lights up for progress files alone and counts them next to the task rows', () => {
-  const node = getCapabilityNodes('zh-CN').find(item => item.id === 'chief-of-staff');
-  assert.ok(node.supportLabel.includes('进度文件入口与未上面板的进度'), 'the node names the progress entries');
-
-  const board = rows => ({ path: '.agentic-dev/tasks/_taskboard.md', recognized: rows.length > 0, rows });
-  const files = count => Array.from({ length: count }, (_, index) => ({ path: '.agentic-dev/tasks/f' + index + '/progress.md', title: '进度' + index, updated: '2026-11-15' }));
-  const bare = { features: [], adrs: [], other: [], inbox: [], bugs: [] };
-  const coverage = computeCapabilityCoverage({
-    projects: [
-      // No task board at all: the progress files of the tasks directory light the node.
-      { id: 'files', name: '仅进度工程', ...bare, progressFiles: files(2) },
-      // Board rows and progress files add up.
-      { id: 'both', name: '面板与进度工程', ...bare, taskBoard: board([{ title: '甲' }, { title: '乙' }]), progressFiles: files(1) },
-      { id: 'none', name: '无面板工程', ...bare },
-    ],
-    skills: [],
-    handoffs: [],
-  });
-
-  const delegation = coverage.byId.get('chief-of-staff');
-  assert.equal(delegation.isLit, true);
-  assert.deepEqual(delegation.litProjects.map(project => project.id), ['files', 'both']);
-  assert.equal(delegation.artifactCount, 5, 'task rows and progress files each count as one artifact');
-  assert.equal(delegation.coverageNote, '已点亮 2 个项目（5 项产物）');
 });
 
 test('research node is visualized and lit by research tickets or knowledge source documents', () => {

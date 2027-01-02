@@ -245,7 +245,7 @@ export const CAPABILITY_NODES = [
     summary: 'Runs an evidence-first, root-cause, regression-verified loop for error logs, flaky failures, and performance regressions.',
     whenToUse: 'When hitting hard-to-pinpoint errors, broken behavior, or performance regressions.',
     argsHint: 'Pass bug symptoms, stack traces, reproduction steps, or the bug record path.',
-    artifactsHint: 'Regression tests and bug folder status updates (auto-detects bugs/, docs/bugs/, etc., with per-project overrides)',
+    artifactsHint: 'Regression tests and bug folder status updates (auto-detects common folders such as bugs/, docs/bugs/)',
     promptTemplate: 'Use diagnosing-bugs to diagnose and fix the following bug end to end, add a regression test, and update the bug status:\n',
     supportStatus: 'visualized',
     supportLabel: 'Visualized (Bug list shows investigating, fixing, needs-verification, and fixed states)',
@@ -275,7 +275,7 @@ export const CAPABILITY_NODES = [
     summary: 'Investigates official docs, source code, and primary references, writing a cited research report.',
     whenToUse: 'Comparing third-party libraries, verifying API behavior, or evaluating an unfamiliar stack.',
     argsHint: 'Pass the specific research question, technical topic, and suggested output directory.',
-    artifactsHint: 'Research reports & knowledge Markdown (auto-detects docs/research/, research/, docs/knowledge/, etc., with per-project overrides)',
+    artifactsHint: 'Research reports & knowledge Markdown (auto-detects common folders such as docs/research/, research/, docs/knowledge/)',
     promptTemplate: 'Use research to check primary sources for the following technical question and write a cited report:\n',
     supportStatus: 'visualized',
     supportLabel: 'Visualized (Knowledge & research tab aggregates research tickets, knowledge docs, and deep logs)',
@@ -320,10 +320,10 @@ export const CAPABILITY_NODES = [
     summary: 'Coordinates subagent delegation, phase checkpoints, and dated task tracking so cross-session work stays auditable.',
     whenToUse: 'Coordinating multiple workstreams, tracking feature phase progress, or checkpointing global state.',
     argsHint: 'Pass the target goal, feature progress path, or task context to summarize.',
-    artifactsHint: 'Progress files in the tasks folder (auto-detects tasks/, docs/tasks/, etc., with per-project overrides) and task board',
+    artifactsHint: 'In-session delegation & phase summaries (custom progress files and task boards are not hardcoded into the workbench)',
     promptTemplate: 'Use chief-of-staff to summarize current phase progress, blockers, and the next delegatable actions.',
-    supportStatus: 'visualized',
-    supportLabel: 'Visualized (Progress tab: task board rows, five-state counts, status filter, board source link, progress file links, and unlisted progress)',
+    supportStatus: 'session-only',
+    supportLabel: 'Session-only · does not parse task boards or custom progress files',
   },
   {
     id: 'loop-me',
@@ -460,8 +460,8 @@ export const PRODUCT_ROADMAP = [
       },
       {
         key: 'progressAndResearch',
-        title: 'Task phase progress & research aggregation',
-        description: 'Parses five-state task board rows into a Progress tab, plus a Knowledge & research tab aggregating research tickets, deep logs, and knowledge docs.',
+        title: 'Research & knowledge aggregation',
+        description: 'Aggregates research tickets from exploration features and indexes deep logs and knowledge docs in common knowledge folders on the Knowledge tab.',
         done: true,
       },
       {
@@ -666,16 +666,6 @@ function collectProjectHit(nodeId, project, locale) {
     }
     case 'domain-modeling': {
       const count = adrs.length + domainDocs.length;
-      if (!count) return null;
-      return {
-        featureId: '',
-        artifactCount: count,
-      };
-    }
-    // Lit by the task rows read from a recognised task board or by the progress
-    // files of the tasks directory; each row and each file counts as one artifact.
-    case 'chief-of-staff': {
-      const count = (project.taskBoard?.rows?.length ?? 0) + (project.progressFiles?.length ?? 0);
       if (!count) return null;
       return {
         featureId: '',

@@ -436,7 +436,7 @@ describe('project watch targets', () => {
     }
   };
 
-  it('selects root documentation, tracker, docs and side-channel directories only', async () => {
+  it('selects root documentation, tracker, docs and side-channel directories while ignoring legacy dirs', async () => {
     const root = await makeTempDir();
     await makeTree(root, [
       '.scratch/feat/issues',
@@ -459,7 +459,7 @@ describe('project watch targets', () => {
       project: {
         dirs: {
           inbox: 'custom-inbox',
-          bugs: '.agentic-dev/bugs',
+          bugs: 'custom-inbox',
           tasks: '.agentic-dev/tasks',
           knowledge: ['custom-knowledge'],
         },
@@ -473,15 +473,17 @@ describe('project watch targets', () => {
       '.scratch',
       'custom-tracker',
       'docs',
+      '.agentic-dev/inbox',
       '.agentic-dev/bugs',
-      '.agentic-dev/tasks',
-      'custom-inbox',
-      'custom-knowledge',
+      '.agentic-dev/knowledge',
     ]) {
       assert.ok(relative.includes(expected), expected + ' is watched');
     }
     assert.ok(!relative.includes('docs/adr'), 'nested docs/adr collapses into docs');
     assert.ok(!relative.includes('.agentic-dev'), 'the whole .agentic-dev tree is not watched blindly');
+    for (const retired of ['.agentic-dev/tasks', 'custom-inbox', 'custom-knowledge']) {
+      assert.ok(!relative.includes(retired), retired + ' is not watched (project.dirs and task dirs are retired)');
+    }
     for (const ignored of ['node_modules', '.git', 'dist', 'build']) {
       assert.ok(!relative.some(dir => dir === ignored || dir.startsWith(ignored + '/')), ignored + ' is never watched');
     }
@@ -520,7 +522,7 @@ describe('project watch targets', () => {
     assert.ok(!configuredRel.includes('.work'), 'configured tracker roots replace declared tracker roots');
   });
 
-  it('silently skips missing directories and does not fall back from a configured path', async () => {
+  it('skips missing declared directories and ignores retired project.dirs mappings', async () => {
     const root = await makeTempDir();
     await fs.mkdir(path.join(root, 'inbox'));
     const result = computeWatchTargets({
@@ -530,12 +532,21 @@ describe('project watch targets', () => {
       isDirectory: isExistingDirectory,
     });
     const relative = result.directories.map(dir => path.relative(root, dir).split(path.sep).join('/'));
-    assert.deepEqual(relative, [], 'a configured inbox suppresses the default inbox candidate');
+    assert.deepEqual(relative, ['inbox'], 'default inbox candidate is watched and missing knowledge is skipped');
   });
 });
 
 describe('desktop projects watcher', () => {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  async function waitUntil(predicate, timeoutMs = 2000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await sleep(15);
+    }
+    assert.ok(predicate(), 'condition not met within ' + timeoutMs + 'ms');
+  }
 
   function createFakeWatch({ failOn = [] } = {}) {
     const watchers = [];
@@ -567,6 +578,7 @@ describe('desktop projects watcher', () => {
       configPath,
       appRoot: base,
       defaultProjectsEnv: '[]',
+      userOverlaysDir: options.userOverlaysDir ?? '',
       debounceMs: 40,
       readConfigImpl: async () => ({ projects: state.projects }),
       watchImpl: fake.watchImpl,
@@ -725,32 +737,34 @@ describe('desktop projects watcher', () => {
     watcher.close();
   });
 
-  it('syncs custom directory mappings on config change and closes old handles', async () => {
+  it('syncs tracker roots on config change and closes old handles', async () => {
     const root = await makeTempDir();
-    await fs.mkdir(path.join(root, 'inbox-a'));
-    await fs.mkdir(path.join(root, 'inbox-b'));
+    await fs.mkdir(path.join(root, 'plans-a'));
+    await fs.mkdir(path.join(root, 'plans-b'));
     const { calls, configDir, watchers, state, watcher } = await watcherFixture([
-      { id: 'a', root, dirs: { inbox: 'inbox-a' } },
+      { id: 'a', root, trackerRoots: ['plans-a'] },
     ]);
-    const configWatcher = watchers.find(item => item.target === configDir);
-    const rootWatcher = watchers.find(item => item.target === root);
-    const inboxA = watchers.find(item => item.target === path.join(root, 'inbox-a'));
-    assert.ok(inboxA && !inboxA.closed);
-    assert.equal(watchers.some(item => item.target === path.join(root, 'inbox-b')), false);
+    try {
+      const configWatcher = watchers.find(item => item.target === configDir);
+      const rootWatcher = watchers.find(item => item.target === root);
+      const plansA = watchers.find(item => item.target === path.join(root, 'plans-a'));
+      assert.ok(plansA && !plansA.closed);
+      assert.equal(watchers.some(item => item.target === path.join(root, 'plans-b')), false);
 
-    state.projects = [{ id: 'a', root, dirs: { inbox: 'inbox-b' } }];
-    configWatcher.emitChange('deck.json');
-    await sleep(70);
-    assert.equal(calls.length, 1);
-    assert.equal(inboxA.closed, true, 'old mapped directory watcher is closed');
-    assert.equal(rootWatcher.closed, false, 'unchanged root watcher is reused');
-    const inboxB = watchers.find(item => item.target === path.join(root, 'inbox-b'));
-    assert.ok(inboxB && !inboxB.closed, 'new mapped directory watcher is active');
+      state.projects = [{ id: 'a', root, trackerRoots: ['plans-b'] }];
+      configWatcher.emitChange('deck.json');
+      await waitUntil(() => {
+        const nextB = watchers.find(item => item.target === path.join(root, 'plans-b'));
+        return calls.length === 1 && plansA.closed && nextB && !nextB.closed;
+      });
+      assert.equal(rootWatcher.closed, false, 'unchanged root watcher is reused');
 
-    inboxB.emitChange('item.md');
-    await sleep(70);
-    assert.equal(calls.length, 2);
-    watcher.close();
+      const plansB = watchers.find(item => item.target === path.join(root, 'plans-b'));
+      plansB.emitChange('item.md');
+      await waitUntil(() => calls.length === 2);
+    } finally {
+      watcher.close();
+    }
   });
 
   it('attaches directories created after startup and re-resolves when tracker docs change', async () => {
@@ -927,6 +941,65 @@ describe('desktop projects watcher', () => {
       configWatch.emitChange('deck.json', 'rename');
       await sleep(150);
       assert.ok(calls.length > 1, 'adding a registration still notifies');
+    } finally {
+      watcher.close();
+    }
+  });
+
+  it('detects first user overlay creation starting from an empty home', async () => {
+    const home = await makeTempDir();
+    const meta = path.join(home, '.matt-deck');
+    const dir = path.join(meta, 'overlays');
+    const { watchers, watcher, calls } = await watcherFixture([], { userOverlaysDir: dir });
+    try {
+      const active = target => watchers.find(w => w.target === target && !w.closed);
+      await assert.rejects(fs.access(meta));
+      assert.ok(active(home));
+      await fs.mkdir(meta);
+      active(home).emitChange('.matt-deck', 'rename');
+      await waitUntil(() => active(meta));
+      await fs.mkdir(dir);
+      active(meta).emitChange('overlays', 'rename');
+      await waitUntil(() => active(dir) && calls.length > 0);
+      assert.ok(!active(home) && !active(meta));
+    } finally {
+      watcher.close();
+    }
+  });
+
+  it('watches project .matt-deck/overlays and userOverlaysDir including delayed creation without creating directories', async () => {
+    const projectRoot = await makeTempDir();
+    const userMeta = await makeTempDir();
+    const userOverlaysDir = path.join(userMeta, 'overlays');
+    await fs.mkdir(path.join(projectRoot, '.matt-deck', 'overlays'), { recursive: true });
+
+    const { calls, watchers, watcher } = await watcherFixture(
+      [{ id: 'a', root: projectRoot }],
+      { userOverlaysDir },
+    );
+    try {
+      const metaWatcher = watchers.find(item => item.target === path.join(projectRoot, '.matt-deck'));
+      assert.ok(metaWatcher && metaWatcher.options.recursive === true, 'project .matt-deck is watched recursively');
+
+      // User overlays directory does not exist yet: must NOT be created, parent is watched non-recursively.
+      await assert.rejects(fs.access(userOverlaysDir));
+      const parentWatcher = watchers.find(item => item.target === userMeta);
+      assert.ok(parentWatcher, 'existing user .matt-deck parent is watched for delayed overlays creation');
+
+      metaWatcher.emitChange('overlays/focus.json', 'change');
+      await sleep(90);
+      assert.equal(calls.length, 1, 'project overlay definition edits notify');
+
+      // Creating user overlays dir transitions watcher to recursive userOverlaysDir watch.
+      await fs.mkdir(userOverlaysDir, { recursive: true });
+      parentWatcher.emitChange('overlays', 'rename');
+      await waitUntil(() => watchers.some(item => item.target === userOverlaysDir && item.options.recursive === true && !item.closed));
+      assert.equal(parentWatcher.closed, true, 'parent watcher closes once overlays dir watcher attaches');
+
+      const userWatcher = watchers.find(item => item.target === userOverlaysDir && !item.closed);
+      const before = calls.length;
+      userWatcher.emitChange('focus.json', 'change');
+      await waitUntil(() => calls.length > before);
     } finally {
       watcher.close();
     }

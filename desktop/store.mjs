@@ -28,14 +28,9 @@ export function desktopSettingsPathFor(dir) {
   return path.join(dir, 'desktop-settings.json');
 }
 
-/** The workbench-local in-progress overlay of tickets; kept apart from the registration config. */
+/** Legacy path of the retired workbench-local ticket overlay file (kept for explicit migration). */
 export function ticketOverlayPathFor(dir) {
   return path.join(dir, 'ticket-overlay.json');
-}
-
-/** Workbench-local custom read-only overlay directory (kept in app data, never inside a project). */
-export function localOverlaysDirFor(dir) {
-  return path.join(dir, 'overlays');
 }
 
 /** Directory where downloaded update installers are cached and verified. */

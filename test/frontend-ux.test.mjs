@@ -50,10 +50,10 @@ import {
   skillInstallCommand,
   skillUpdateCommand,
   sliceAttention,
+  globalSettingsFormMarkup,
   specSummaryMarkup,
-  syncTaskNoteToggles,
-  taskProgressView,
 } from '../public/app.js';
+import { docQuickActionsMarkup } from '../public/dock.mjs';
 import { formatDate, getLocale, setLocale } from '../public/i18n.mjs';
 import { createHandoffUnread } from '../public/unread.mjs';
 
@@ -200,8 +200,10 @@ test('project page removes specialized assessment summary, checkpoints and 4-dro
     assert.ok(!html.includes('data-assessment-toggle'), `${locale}: no dedicated assessment toggle button`);
     assert.ok(!html.includes('data-assessment-clear'), `${locale}: no clear assessment filters button`);
     assert.match(html, /data-overlay-menu-toggle="true"[^>]* aria-expanded="true"/);
-    assert.match(html, /data-overlay-layer-toggle="in-progress"/);
+    assert.doesNotMatch(html, /data-overlay-layer-toggle="in-progress"/);
+    assert.doesNotMatch(html, /data-overlay-manage-states/);
     assert.match(html, /data-overlay-layer-toggle="assessment"/);
+    assert.match(html, /data-overlay-custom-guide="true"/);
   }
 });
 
@@ -209,12 +211,18 @@ test('ticket keyword search matches enabled overlay active and badge labels and 
   const assessed = makeIssue({
     id: '1',
     name: '原生任务甲',
-    inProgress: { state: 'in-progress', note: '处理中' },
     assessment: { difficulty: { stars: 4 }, risk: 'critical', visibility: 'scenario', checkpoint: 'none' },
+    overlays: {
+      focus: { active: { label: '本周重点', tone: 'info' } },
+    },
   });
   const plain = makeIssue({ id: '2', name: '原生任务乙' });
   const project = makeProject([assessed, plain]);
   project.features[0].assessment = { status: 'valid', assessedAt: '2026-12-22T10:00:00Z' };
+  project.overlayLayers = [
+    { id: 'assessment', label: '票据评估', defaultEnabled: true, kind: 'companion-readonly', source: 'builtin' },
+    { id: 'focus', label: '关注', defaultEnabled: true, kind: 'custom', source: 'project' },
+  ];
 
   const parseCards = html => (html.match(/<article class="panel issue[^"]*"[^>]*>[\s\S]*?<\/article>/g) ?? []).map(card => {
     const attr = key => card.match(new RegExp(`data-${key}="([^"]*)"`))?.[1] ?? '';
@@ -228,19 +236,14 @@ test('ticket keyword search matches enabled overlay active and badge labels and 
   const enabledHtml = projectPage(project, 'feat-1', { mode: 'tickets' });
   const enabledCards = parseCards(enabledHtml);
   const scopeEnabled = { querySelector: selector => selector === '.issue-grid' ? { querySelectorAll: () => enabledCards } : null };
-  applyIssueFilter(scopeEnabled, { issueQuery: '严重风险' });
-  assert.deepEqual(enabledCards.filter(c => !c.hidden).map(c => c.dataset.issue), ['1']);
-  applyIssueFilter(scopeEnabled, { issueQuery: '开发中' });
+  applyIssueFilter(scopeEnabled, { issueQuery: '本周重点' });
   assert.deepEqual(enabledCards.filter(c => !c.hidden).map(c => c.dataset.issue), ['1']);
 
-  // Disabling the assessment layer removes its badges and stops keyword search from matching them.
-  const disabledAssessHtml = projectPage(project, 'feat-1', { mode: 'tickets', overlayPrefs: { assessment: false } });
-  const disabledAssessCards = parseCards(disabledAssessHtml);
-  const scopeDisabled = { querySelector: selector => selector === '.issue-grid' ? { querySelectorAll: () => disabledAssessCards } : null };
-  applyIssueFilter(scopeDisabled, { issueQuery: '严重风险' });
-  assert.deepEqual(disabledAssessCards.filter(c => !c.hidden).map(c => c.dataset.issue), []);
-  applyIssueFilter(scopeDisabled, { issueQuery: '开发中' });
-  assert.deepEqual(disabledAssessCards.filter(c => !c.hidden).map(c => c.dataset.issue), ['1']);
+  const disabledFocusHtml = projectPage(project, 'feat-1', { mode: 'tickets', overlayPrefs: { focus: false } });
+  const disabledFocusCards = parseCards(disabledFocusHtml);
+  const scopeDisabled = { querySelector: selector => selector === '.issue-grid' ? { querySelectorAll: () => disabledFocusCards } : null };
+  applyIssueFilter(scopeDisabled, { issueQuery: '本周重点' });
+  assert.deepEqual(disabledFocusCards.filter(c => !c.hidden).map(c => c.dataset.issue), []);
 });
 
 test('overlay preferences persist per layer and migrate legacy matt-show-assessment preference', () => {
@@ -255,7 +258,7 @@ test('overlay preferences persist per layer and migrate legacy matt-show-assessm
   assert.deepEqual(readOverlayPrefs(storage), { assessment: true, 'in-progress': false });
 });
 
-test('resolveIssueOverlays enforces 1 active slot (local state priority) and round-robin max 3 badges with overflow', () => {
+test('resolveIssueOverlays enforces 1 active slot in layer order and round-robin max 3 badges with overflow', () => {
   const issue = makeIssue({
     id: '1',
     overlays: {
@@ -269,21 +272,15 @@ test('resolveIssueOverlays enforces 1 active slot (local state priority) and rou
         badges: [{ label: '徽章三', tone: 'warn' }, { label: '徽章四（超上限）', tone: 'danger' }],
         tooltipLines: ['提示乙'],
       },
-      'in-progress': {
-        active: { label: '等待回复', tone: 'warn' },
-      },
     },
   });
   const layers = [
     { id: 'layer-a', label: '层甲', defaultEnabled: true },
     { id: 'layer-b', label: '层乙', defaultEnabled: true },
-    { id: 'in-progress', label: '本地工作状态', defaultEnabled: true },
   ];
   const resolved = resolveIssueOverlays(issue, { prefs: {}, layers });
-  // Local work state always takes priority for the active slot even when listed later.
-  assert.equal(resolved.active.label, '等待回复');
-  assert.equal(resolved.activeLayerId, 'in-progress');
-  // Round-robin guarantees every badge-carrying layer gets at least 1 slot before second badges fill in.
+  assert.equal(resolved.active.label, '活跃甲');
+  assert.equal(resolved.activeLayerId, 'layer-a');
   assert.equal(resolved.badges.length, OVERLAY_CARD_MAX_BADGES);
   assert.deepEqual(resolved.badges.map(b => b.label), ['徽章一', '徽章三', '徽章二']);
   assert.equal(resolved.overflowCount, 1);
@@ -446,7 +443,7 @@ test('renderOverview empty state presents onboarding with document conventions a
   assert.match(html, /<section[^>]*class="[^"]*onboarding[^"]*"[^>]*aria-label="开箱引导"/, 'the empty overview renders a structured onboarding card');
   assert.match(html, /<button[^>]*data-add="project"[^>]*>登记本地项目<\/button>/, 'the onboarding offers registering a local project');
   assert.match(html, /<button[^>]*data-demo-project[^>]*>加载示例项目<\/button>/, 'the onboarding offers loading the demo project');
-  for (const path of ['.scratch/*/spec.md', '.scratch/*/map.md', '.scratch/*/issues/', 'docs/adr/', 'GLOSSARY.md', 'inbox/ · bugs/ · tasks/ · docs/research/']) {
+  for (const path of ['.scratch/*/spec.md', '.scratch/*/map.md', '.scratch/*/issues/', 'docs/adr/', 'GLOSSARY.md', 'inbox/ · bugs/ · docs/research/']) {
     assert.ok(html.includes(path), 'the onboarding explains the ' + path + ' convention');
   }
   assert.ok(!html.includes('.agentic-dev/'), 'the onboarding does not hardcode .agentic-dev/');
@@ -482,6 +479,9 @@ test('issueFilterTags and matchesIssueFilter compose status chips with text quer
   assert.equal(matchesIssueFilter(issueFilterTags(blockedIssue), '被阻塞票', 'actionable', '阻塞'), false);
   assert.equal(matchesIssueFilter(issueFilterTags(blockedIssue), '被阻塞票', 'blocked', '阻塞'), true);
   assert.equal(matchesIssueFilter(issueFilterTags(doneIssue), '已完成票', 'incomplete', '已完成'), false);
+
+  const recorded = makeIssue({ id: '6', name: '已实施待回写', status: 'open', actionable: false, hasImplementationRecord: true });
+  assert.deepEqual(issueFilterTags(recorded), ['all', 'incomplete', 'attention']);
 });
 
 test('projectPage renders status quick-filter chips with counts and preserves active filter', () => {
@@ -793,39 +793,15 @@ test('dockAcceptanceEditing blocks the refresh while the confirm bar, focus or u
     activeElement: null,
   };
   assert.equal(dockAcceptanceEditing(dirtyEditor), true, 'unsaved acceptance edits hold the refresh');
-
-  const withWorkNote = (value, savedNote) => ({
-    querySelector: selector => (selector === '#dock [data-work-note]' ? { value, dataset: { savedNote } } : null),
-    activeElement: null,
-  });
-  assert.equal(dockAcceptanceEditing(withWorkNote('正在输入', '已保存的备注')), true, 'an unsaved work-note edit holds the refresh');
-  assert.equal(dockAcceptanceEditing(withWorkNote('已保存的备注', '已保存的备注')), false, 'a saved work note lets the refresh run');
-  assert.equal(dockAcceptanceEditing(withWorkNote('', undefined)), false, 'a note that was never stored is not dirty while empty');
 });
 
-test('app wires the in-progress bar of the dock: note editing, clearing, focus and refresh protection', async () => {
+test('app removes dedicated work-state handlers while keeping acceptance wiring and overlay guide', async () => {
   const appSource = await publicFile('app.js');
-  const delegation = appSource.slice(appSource.indexOf("document.addEventListener('click'"), appSource.indexOf("main.addEventListener('click'"));
-  for (const attribute of ['[data-work-save]', '[data-work-clear]']) {
-    assert.ok(delegation.includes(attribute), 'the click delegation knows ' + attribute);
+  for (const legacy of ['/api/ticket-in-progress', '/api/work-states', 'data-overlay-manage-states', 'workStatesDialogMarkup', 'ticket-work-set']) {
+    assert.ok(!appSource.includes(legacy), 'legacy reference removed: ' + legacy);
   }
-  assert.ok(delegation.includes('if (clearing) await clearTicketWork(data.project, data.path);'), 'the bar clears the mark through the shared clearing call');
-  assert.ok(delegation.includes('else await setTicketWork(data.project, data.path, note);'), 'the bar saves the note through the shared marking call');
-  assert.ok(appSource.includes("} else if (item.action === 'ticket-work-note') {\n      focusDockWorkNote(item.payload.projectId, item.payload.path);"), 'the context menu focuses the dock note input');
-  assert.ok(appSource.includes("} else if (item.action === 'ticket-work-clear') {\n      await clearTicketWork(item.payload.projectId, item.payload.path);"), 'the context menu clears through the same call as the bar');
-  assert.ok(appSource.includes("if (event.key !== 'Enter' || !event.target.matches?.('[data-work-note]')) return;"), 'Enter inside the note input saves');
-  assert.ok(appSource.includes("event.target.closest('.dock-in-progress')?.querySelector('[data-work-save]')?.click();"));
-  assert.ok(appSource.includes("const wanted = dockWorkNoteFocus?.projectId === projectId && dockWorkNoteFocus?.path === detail.path;"), 'only the ticket asked for receives the focus request');
-  assert.ok(appSource.includes('if (input) focusWorkNoteInput(input);'), 'a rendered ticket detail hands focus to the note input when asked or kept');
-  assert.ok(appSource.includes('if (workSlot.dataset.workState !== signature) {'), 'the dock bar re-renders when the work state changes and only then');
-  assert.ok(appSource.includes("settleTicketWork(projectId, ticketPath, result.inProgress, note !== undefined ? t('ticketInProgress.noteSaved') : t('ticketInProgress.marked'));"), 'marking and note saving each report their own outcome');
-  assert.ok(appSource.includes("settleTicketWork(projectId, ticketPath, undefined, t('ticketInProgress.cleared'));"), 'clearing reports its outcome');
+  assert.ok(appSource.includes('customOverlayGuideDialogMarkup'), 'onboarding guide stays wired');
   assert.ok(!appSource.includes('window.prompt'), 'no window.prompt anywhere in the app');
-
-  const style = await publicFile('style.css');
-  assert.match(style, /\.dock-work-slot:empty \{ display: none; \}/, 'an empty slot takes no space');
-  assert.match(style, /\.dock-in-progress \{/);
-  assert.match(style, /\.dock-in-progress-note input \{[^}]*min-width: 0;/, 'the note input can shrink on narrow screens');
 });
 
 test('app wires acceptance saving, the inline confirm, refresh blocking and project-change subscription', async () => {
@@ -1930,6 +1906,15 @@ test('featureState ranks tickets waiting for a person above claimed work and cou
   });
   assert.equal(featureState(dropped).id, 'cancelled', 'a feature whose tickets are all cancelled is settled as no work');
   assert.equal(featureOptionLabel(dropped), '搁置规格（feat-x） · 共 2 票不实施', 'it says so instead of showing 0/0');
+
+  const recorded = makeIssue({ id: '8', name: '已实施待回写', status: 'open', actionable: false, hasImplementationRecord: true });
+  const recordedFeature = makeFeature({ name: '已动过规格', issues: [recorded] });
+  assert.equal(featureState(recordedFeature).id, 'attention', 'recorded open tickets count as needing attention');
+  assert.equal(featureOptionLabel(recordedFeature), '已动过规格（feat-x） · 0/1，1 票待核对状态');
+  const recordedCard = projectPage(makeProject([recorded]), 'feat-1', { mode: 'tickets' });
+  const card = recordedCard.match(/<article class="panel issue[^"]*"[\s\S]*?<\/article>/)?.[0] ?? '';
+  assert.ok(card.includes('状态待核对'), 'the ticket card says the status needs review');
+  assert.ok(!card.includes('>可开工<'), 'the recorded ticket is no longer shown as actionable');
 });
 
 test('featureOptionLabel tags only unusual types at the end of the row', () => {
@@ -2164,15 +2149,16 @@ test('specSummaryMarkup renders description, dates and progress for a spec with 
     ],
     mtime: updated,
   });
-  const html = specSummaryMarkup(feature);
+  const html = specSummaryMarkup(feature, 'proj-1', { project: { id: 'proj-1', root: 'D:/Demo/proj-1' } });
   assert.ok(html.includes('<section class="spec-summary'), 'renders the summary section');
   assert.ok(html.includes('这是规格描述。'), 'shows spec summary');
   assert.ok(html.includes('创建日期 2026-12-03'), 'shows created date');
   assert.ok(html.includes('最近更新 ' + formatDate(updated)), 'shows mtime with the shared date format');
   assert.ok(html.includes('<progress aria-label="已完成或解决 1 / 3" value="1" max="3">'), 'progress matches overview semantics');
   assert.ok(html.includes('<strong>1 / 3</strong>'), 'progress label shows the same counts');
-  assert.ok(html.includes('<p class="spec-summary-path">' + uiIcon('path-relative') + '<span>.scratch/feat-1/spec.md</span></p>'), 'shows the spec relative path');
-  assert.ok(!html.includes('<button'), 'no interactive controls inside the summary');
+  assert.ok(html.includes('<span>.scratch/feat-1/spec.md</span>'), 'shows the spec relative path');
+  assert.ok(html.includes('class="spec-summary-path spec-doc-copy" data-copy=".scratch/feat-1/spec.md"'), 'relative path is click-to-copy');
+  assert.ok(html.includes(docQuickActionsMarkup({ file: 'D:/Demo/proj-1/.scratch/feat-1/spec.md', relFile: '.scratch/feat-1/spec.md' })), 'exposes the exact dock general document buttons');
   assert.ok(!html.includes('style='), 'no inline styles inside the summary');
 });
 
@@ -2190,7 +2176,7 @@ test('progress counts exclude cancelled tickets so a fully settled spec shows no
   assert.ok(mixed.includes('<span>已完成或解决（1 票不实施）</span>'), 'the cancelled note merges into the label');
   assert.ok(mixed.includes('aria-label="已完成或解决（1 票不实施） 2 / 2"'), 'progress matches overview semantics');
   assert.ok(!mixed.includes('/ 3'), 'no stale total remains');
-  assert.ok(!mixed.includes('<button'), 'no interactive controls inside the summary');
+  assert.ok(!mixed.includes('style='), 'no inline styles in summary');
 
   const settled = specSummaryMarkup(makeFeature({
     id: 'feat-2',
@@ -2231,33 +2217,58 @@ test('specSummaryMarkup falls back to placeholder copy and escapes dynamic text'
   assert.ok(hostile.includes('&lt;img'), 'escaped summary still visible');
 });
 
-test('specSummaryMarkup handles pure map and empty feature cases', () => {
+test('specSummaryMarkup handles pure map and empty feature cases with exposed doc buttons', () => {
   assert.equal(specSummaryMarkup(null), '', 'no feature renders nothing');
-  assert.equal(
-    specSummaryMarkup(makeFeature({ map: { path: 'map.md', name: '地图', mtime: 1 } })),
-    '',
-    'pure map without spec renders nothing',
+
+  const pureMap = specSummaryMarkup(
+    makeFeature({ map: { path: '.scratch/m/map.md', name: '地图', mtime: 1 }, mapSections: [{ title: '目标', body: '摸清触发时机' }] }),
+    'proj-1',
+    { project: { id: 'proj-1', root: 'D:/Demo/proj-1' } },
   );
+  assert.ok(pureMap.includes('map-summary'), 'pure map renders a summary card');
+  assert.ok(pureMap.includes('摸清触发时机'), 'map goal summary is shown');
+  assert.ok(pureMap.includes(docQuickActionsMarkup({ file: 'D:/Demo/proj-1/.scratch/m/map.md', relFile: '.scratch/m/map.md' })), 'pure map exposes dock general doc buttons');
+  assert.ok(!pureMap.includes('<progress'), 'map with no tickets renders no progress bar');
 
   const pureMapWithSpec = specSummaryMarkup(makeFeature({
     map: { path: 'map.md', name: '地图', mtime: 1 },
     spec: { path: 'spec.md', name: '规格', mtime: 1, summary: '地图配套规格。', created: '2026-12-01' },
-  }));
-  assert.ok(pureMapWithSpec.includes('地图配套规格。'), 'pure map with spec still shows description');
-  assert.ok(pureMapWithSpec.includes('创建日期 2026-12-01'), 'pure map with spec shows dates');
-  assert.ok(!pureMapWithSpec.includes('<progress'), 'pure map never renders progress');
+  }), 'proj-1', { project: { id: 'proj-1', root: 'D:/Demo/proj-1' } });
+  assert.ok(pureMapWithSpec.includes('地图配套规格。'), 'map with spec still shows description');
+  assert.ok(pureMapWithSpec.includes('创建日期 2026-12-01'), 'map with spec shows dates');
+  assert.ok(pureMapWithSpec.includes('data-copy="D:/Demo/proj-1/spec.md"') && pureMapWithSpec.includes('data-copy="D:/Demo/proj-1/map.md"'), 'both spec and map absolute copy buttons render');
+  assert.ok(!pureMapWithSpec.includes('<progress'), 'zero tickets never render progress');
 });
 
 test('spec summary path line escapes markup and stays absent without a spec path', () => {
   const hostile = specSummaryMarkup(makeFeature({
     spec: { path: '.scratch/a"b/<x>/spec.md', name: '规格', mtime: 1, summary: '描述。' },
     issues: [makeIssue({ id: '1' })],
-  }));
+  }), 'proj-1', { project: { id: 'proj-1', root: 'D:/Demo/proj-1' } });
   assert.ok(hostile.includes('<span>.scratch/a&quot;b/&lt;x&gt;/spec.md</span>'), 'path text is escaped in the summary');
+  assert.ok(hostile.includes('data-copy=".scratch/a&quot;b/&lt;x&gt;/spec.md"'), 'data-copy attribute escapes markup characters');
   assert.ok(!hostile.includes('<x>'), 'markup in paths never becomes elements');
 
   const noPath = specSummaryMarkup(makeFeature({ spec: { name: '规格', mtime: 1 }, issues: [makeIssue({ id: '1' })] }));
   assert.ok(!noPath.includes('spec-summary-path'), 'no path line when the spec record carries no path');
+});
+
+test('projectPage exposes doc quick actions on spec and map cards and separates project settings from registration', () => {
+  const specProject = makeProject([makeIssue({ id: '1' })]);
+  specProject.features[0].spec = { path: '.scratch/feat-1/spec.md', name: '规格', mtime: 1, summary: '摘要' };
+  const specHtml = projectPage(specProject, 'feat-1', { mode: 'tickets' });
+  assert.ok(specHtml.includes('data-project-settings="proj-1"'), 'header offers direct 项目设置 entry');
+  assert.ok(specHtml.includes('>项目设置</button>'), '项目设置 button label rendered');
+  assert.ok(specHtml.includes('data-manage="proj-1"'), '管理登记 entry kept for binding fields');
+  assert.ok(specHtml.includes(docQuickActionsMarkup({ file: 'D:/Demo/proj-1/.scratch/feat-1/spec.md', relFile: '.scratch/feat-1/spec.md' })), 'spec card has all four dock doc actions');
+
+  const mapProject = makeProject([makeIssue({ id: '2', kind: 'exploration' })]);
+  mapProject.features[0].map = { path: '.scratch/feat-1/map.md', name: '地图', mtime: 1 };
+  mapProject.features[0].mapSections = [{ title: '目标', body: '地图目标摘要' }];
+  const mapHtml = projectPage(mapProject, 'feat-1', { mode: 'map' });
+  assert.ok(mapHtml.includes(docQuickActionsMarkup({ file: 'D:/Demo/proj-1/.scratch/feat-1/map.md', relFile: '.scratch/feat-1/map.md' })), 'map card has all four dock doc actions');
+  assert.ok(mapHtml.includes('data-copy=".scratch/feat-1/map.md"'), 'map relative path copy is exposed');
+  assert.ok(!mapHtml.includes('style='), 'no inline styles in project page');
 });
 
 test('projectPage inserts the spec summary between controls and tab content', () => {
@@ -2293,7 +2304,7 @@ test('projectPage omits the spec summary when no feature is selected', () => {
 
 test('spec summary styles live in the stylesheet with the panel language', async () => {
   const css = await publicFile('style.css');
-  for (const selector of ['.spec-summary', '.spec-summary-desc', '.spec-summary-dates', '.spec-summary-path', '.spec-summary-progress']) {
+  for (const selector of ['.spec-summary', '.spec-summary-desc', '.spec-summary-dates', '.spec-summary-path', '.spec-summary-progress', '.spec-doc-list', '.spec-doc-item', '.spec-doc-actions', '.spec-doc-copy']) {
     assert.ok(css.includes(selector), 'missing stylesheet rule: ' + selector);
   }
 });
@@ -2426,353 +2437,28 @@ test('spec section chip styles live in the stylesheet with the chip language', a
   }
 });
 
-// ── 任务进度页签 ─────────────────────────────
+// ── 自定义任务面板与进度文件解析退役回归 ─────────────────────────────
 
-const TASK_BOARD_PATH = '.agentic-dev/tasks/_taskboard.md';
-const TASK_ROWS = [
-  { title: '支持图书预约', module: 'circulation', status: 'not-started', note: '待开始', updated: '2026-11-28' },
-  { title: '支持到期前续借', module: 'circulation', status: 'in-progress', note: '开发中（下一步：补齐续借次数校验）', updated: '2026-11-27' },
-  { title: '上线逾期提醒（短信渠道）', module: 'notification', status: 'paused', note: '暂停（进度；等待短信通道配额确认）', updated: '2026-11-26' },
-  { title: '归还日期按闭馆时间顺延', module: 'circulation', status: 'done', note: '已完成（规格验收通过）', updated: '2026-11-20' },
-  { title: '对账脚本接入定时任务', module: '', status: 'cancelled', note: '', updated: '' },
-  { title: '借阅记录检索提速', module: 'search', status: 'unmarked', note: '排期中', updated: '2026-11-15' },
-];
-// Rows the scan enriched with progress entries: two files on disk, one missing, and two
-// rows without an entry (one with a status note, one without).
-const RESERVATION_PROGRESS = '.agentic-dev/tasks/reservation/progress.md';
-const TASK_ROWS_WITH_PROGRESS = [
-  {
-    title: '支持图书预约', module: 'circulation', status: 'not-started', note: '待开始', updated: '2026-11-28',
-    progressPath: RESERVATION_PROGRESS,
-    progress: { path: RESERVATION_PROGRESS, title: '支持图书预约进度', updated: '2026-11-28', status: 'active', next: '按规格拆分实施票并核对前置依赖' },
-  },
-  {
-    title: '支持到期前续借', module: 'circulation', status: 'in-progress', note: '开发中（下一步：补齐续借次数校验）', updated: '2026-11-27',
-    progressPath: '.agentic-dev/tasks/renewal/progress.md',
-    progress: { path: '.agentic-dev/tasks/renewal/progress.md', title: '支持到期前续借进度', updated: '2026-11-27', status: 'active', next: '' },
-  },
-  {
-    title: '上线逾期提醒（短信渠道）', module: 'notification', status: 'paused', note: '暂停（等待短信通道配额确认）', updated: '2026-11-26',
-    progressPath: '.agentic-dev/tasks/gone/progress.md',
-    progress: { path: '.agentic-dev/tasks/gone/progress.md', missing: true },
-  },
-  { title: '导出逾期名单报表', module: 'report', status: 'in-progress', note: '待验收（待流通组现场确认）', updated: '2026-11-17', progressPath: '' },
-  { title: '对账脚本接入定时任务', module: 'ops', status: 'cancelled', note: '', updated: '', progressPath: '' },
-];
-const CARD_LOSS_PROGRESS = { path: '.agentic-dev/tasks/card-loss/progress.md', title: '支持读者证挂失进度', updated: '2026-11-15' };
-const PROGRESS_FILES = [
-  CARD_LOSS_PROGRESS,
-  { path: RESERVATION_PROGRESS, title: '支持图书预约进度', updated: '2026-11-28' },
-];
 const INBOX_ITEM = { title: '待定想法', path: '.agentic-dev/inbox/idea.md', mtime: 1000 };
-const makeTaskProject = (taskBoard = { path: TASK_BOARD_PATH, recognized: true, rows: TASK_ROWS }) =>
-  makeProject([], { taskBoard, inbox: [INBOX_ITEM] });
-const taskRows = html => html.split('<div class="task-row"').slice(1);
 const cell = (row, pattern) => row.match(pattern)?.[1] ?? '';
 const tabsOf = html => [...html.matchAll(/data-mode="([^"]+)"[^>]*aria-pressed="([^"]+)"/g)].map(match => [match[1], match[2]]);
 const defaultTab = html => tabsOf(html).find(([, pressed]) => pressed === 'true')[0];
 
-test('projectPage places the 任务进度 tab after 收件箱与缺陷 and before 项目文档, only when a task board or progress files are on record', () => {
-  const page = projectPage(makeTaskProject(), 'feat-1', { mode: 'progress' });
+test('projectPage never renders a task progress tab or task rows, even with legacy fields on the record', () => {
+  const legacy = makeProject([], {
+    inbox: [INBOX_ITEM],
+    taskBoard: { path: '.agentic-dev/tasks/_taskboard.md', recognized: true, rows: [{ title: '旧任务' }] },
+    progressFiles: [{ path: '.agentic-dev/tasks/feat/progress.md', title: '旧进度' }],
+  });
+  const page = projectPage(legacy, 'feat-1', { mode: 'progress' });
   assert.deepEqual(tabsOf(page), [
-    ['tickets', 'false'], ['graph', 'false'], ['triage', 'false'], ['progress', 'true'], ['docs', 'false'],
-  ]);
-  assert.ok(page.includes('data-mode="progress" aria-pressed="true">任务进度</button>'));
-
-  // Without a board file and without progress files there is no tab; asking for it lands on the default tab.
-  assert.deepEqual(tabsOf(projectPage(makeProject([], { inbox: [INBOX_ITEM] }), 'feat-1', { mode: 'progress' })), [
     ['tickets', 'true'], ['graph', 'false'], ['triage', 'false'], ['docs', 'false'],
-  ]);
+  ], 'progress tab is gone and requesting mode=progress falls back to tickets');
+  assert.ok(!page.includes('data-task-filter') && !page.includes('task-row') && !page.includes('_taskboard.md'));
 
-  // Progress files alone still offer the tab.
-  const filesOnly = makeProject([], { progressFiles: [CARD_LOSS_PROGRESS], inbox: [INBOX_ITEM] });
-  assert.deepEqual(tabsOf(projectPage(filesOnly, 'feat-1', { mode: 'progress' })), [
-    ['tickets', 'false'], ['graph', 'false'], ['triage', 'false'], ['progress', 'true'], ['docs', 'false'],
-  ]);
-
-  // The board alone never changes which tab opens first.
-  assert.equal(defaultTab(projectPage(makeTaskProject(), 'feat-1', {})), 'tickets');
-  const boardOnly = { id: 'board-only', name: '仅任务面板', root: 'D:/Demo/board-only', adrs: [], other: [], inbox: [], bugs: [], features: [], taskBoard: makeTaskProject().taskBoard };
+  const boardOnly = { id: 'board-only', name: '仅任务面板', root: 'D:/Demo/board-only', adrs: [], other: [], inbox: [], bugs: [], features: [], taskBoard: { path: '.agentic-dev/tasks/_taskboard.md' } };
   assert.equal(defaultTab(projectPage(boardOnly, undefined, {})), 'docs');
   assert.equal(defaultTab(projectPage({ ...boardOnly, inbox: [INBOX_ITEM] }, undefined, {})), 'triage');
-});
-
-test('taskProgressView offers the board original, counted status chips and the task rows in board order', () => {
-  const html = taskProgressView(makeTaskProject(), {});
-  assert.ok(html.includes('<h2>任务进度</h2>'), 'the view is titled');
-  assert.ok(
-    html.includes('class="button" data-doc="' + TASK_BOARD_PATH + '" data-project="proj-1" title="' + TASK_BOARD_PATH + '">任务面板原文 ↗</button>'),
-    'the original board opens in the dock',
-  );
-
-  // 全部 plus one chip per status that has rows, in status order.
-  for (const [id, label, count] of [
-    ['all', '全部', 6], ['not-started', '待开始', 1], ['in-progress', '开发中', 1], ['paused', '暂停', 1], ['done', '已完成', 1], ['cancelled', '已取消', 1], ['unmarked', '未标注', 1],
-  ]) {
-    assert.ok(
-      html.includes('<button type="button" class="chip" data-task-filter="' + id + '" aria-pressed="' + (id === 'all') + '">' + label + ' <span class="chip-count">' + count + '</span></button>'),
-      'missing counted chip: ' + id,
-    );
-  }
-  assert.deepEqual(
-    [...html.matchAll(/data-task-filter="([^"]+)"/g)].map(match => match[1]),
-    ['all', 'not-started', 'in-progress', 'paused', 'done', 'cancelled', 'unmarked'],
-    'the chips follow the status order',
-  );
-
-  // Rows in board order, each with its badge, title, module tag, note and update date.
-  const rows = taskRows(html);
-  assert.deepEqual(rows.map(row => cell(row, /data-task-status="([^"]+)"/)), TASK_ROWS.map(row => row.status));
-  assert.deepEqual(rows.map(row => cell(row, /<span class="badge[^"]*">([^<]*)<\/span>/)), ['待开始', '开发中', '暂停', '已完成', '已取消', '未标注']);
-  assert.deepEqual(rows.map(row => cell(row, /class="task-title">([^<]*)<\/span>/)), TASK_ROWS.map(row => row.title));
-  assert.deepEqual(rows.map(row => cell(row, /class="task-module">([^<]*)<\/span>/)), TASK_ROWS.map(row => row.module));
-  assert.deepEqual(rows.map(row => cell(row, /class="task-updated">([^<]*)<\/span>/)), TASK_ROWS.map(row => row.updated));
-  assert.ok(rows[1].includes('<span class="badge amber">开发中</span>'), 'the badge carries the tone of its status');
-  // The badge and the title share one non-wrapping group, so a long title wraps its own text
-  // under the badge instead of dropping below it while short titles keep the badge beside them.
-  for (const row of rows) {
-    assert.ok(/<span class="task-name"><span class="badge[^"]*">[^<]*<\/span><span class="task-title">/.test(row), 'the badge leads the title in one group');
-  }
-  assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(html), false);
-});
-
-test('taskProgressView narrows the list to the pressed status chip and returns to 全部 when that status has no rows', () => {
-  const project = makeTaskProject();
-  const paused = taskProgressView(project, { taskFilter: 'paused' });
-  assert.deepEqual(taskRows(paused).map(row => cell(row, /class="task-title">([^<]*)<\/span>/)), ['上线逾期提醒（短信渠道）']);
-  assert.match(paused, /data-task-filter="paused" aria-pressed="true"/);
-  // The chips keep counting every row, not only the shown ones.
-  assert.ok(paused.includes('data-task-filter="all" aria-pressed="false">全部 <span class="chip-count">6</span>'));
-
-  // A board without unmarked rows offers no unmarked chip. A filter that names such a status,
-  // or one that is not a status at all, shows everything instead of an empty list.
-  const withoutUnmarked = makeTaskProject({ path: TASK_BOARD_PATH, recognized: true, rows: TASK_ROWS.slice(0, 5) });
-  assert.ok(!taskProgressView(withoutUnmarked, {}).includes('data-task-filter="unmarked"'), 'a status without rows has no chip');
-  for (const taskFilter of ['unmarked', 'awaiting-review', undefined]) {
-    const html = taskProgressView(withoutUnmarked, { taskFilter });
-    assert.equal(taskRows(html).length, 5, 'rows shown for filter ' + taskFilter);
-    assert.match(html, /data-task-filter="all" aria-pressed="true"/);
-  }
-});
-
-test('taskProgressView clamps a status note to two lines behind an expand toggle that the view state opens', () => {
-  const project = makeTaskProject();
-  const collapsed = taskRows(taskProgressView(project, {}));
-  // A note that only repeats the badge label is not shown a second time, so it has no toggle.
-  assert.ok(!collapsed[0].includes('task-note'), '待开始 is shown once, as the badge');
-  assert.ok(collapsed[1].includes('<p class="task-note is-clamped" id="task-note-1">'), 'a longer note starts clamped');
-  assert.ok(
-    collapsed[1].includes('<button type="button" class="link task-note-toggle" data-task-note-toggle="1" aria-expanded="false" aria-controls="task-note-1">展开</button>'),
-    'the toggle names the note it expands',
-  );
-  // A row without a note has neither a note nor a toggle.
-  assert.ok(!collapsed[4].includes('task-note'));
-
-  const expanded = taskRows(taskProgressView(project, { taskNoteExpanded: new Set([1]) }));
-  assert.ok(expanded[1].includes('<p class="task-note is-expanded" id="task-note-1">'), 'the expanded note is no longer clamped');
-  assert.ok(expanded[1].includes('data-task-note-toggle="1" aria-expanded="true" aria-controls="task-note-1">收起</button>'));
-  assert.ok(expanded[2].includes('class="task-note is-clamped"'), 'the other notes stay collapsed');
-
-  // The toggle sits under the note inside the row body and never beside it: shown or hidden, the
-  // note keeps its width, so a note that fits cannot be made to look cut off by its own toggle.
-  for (const row of [...collapsed, ...expanded].filter(row => row.includes('data-task-note-toggle'))) {
-    assert.ok(row.includes('</p><button type="button" class="link task-note-toggle"'), 'the toggle follows its note');
-  }
-  assert.ok(collapsed[1].endsWith('<div class="task-side"><span class="task-updated">2026-11-27</span></div></div>'), 'the side column holds the date only');
-  const undated = taskRows(taskProgressView(makeTaskProject({
-    path: TASK_BOARD_PATH, recognized: true, rows: [{ title: '无日期任务', module: '', status: 'paused', note: '等待确认', updated: '' }],
-  }), {}));
-  assert.ok(!undated[0].includes('task-side'), 'a row without a date has no side column');
-  assert.ok(undated[0].includes('data-task-note-toggle="0"'), 'its note still has a toggle');
-});
-
-test('taskProgressView falls back to the original-board entry for an unrecognised layout or a board without task rows', () => {
-  const boardEntry = 'data-doc="' + TASK_BOARD_PATH + '" data-project="proj-1"';
-  const unrecognised = taskProgressView(makeTaskProject({ path: TASK_BOARD_PATH, recognized: false, rows: [] }), {});
-  assert.ok(unrecognised.includes('任务面板版式未识别'));
-  assert.ok(unrecognised.includes(boardEntry), 'the original board stays reachable');
-  assert.ok(!unrecognised.includes('data-task-filter') && !unrecognised.includes('task-row'), 'no counts and no list');
-
-  const emptyBoard = taskProgressView(makeTaskProject({ path: TASK_BOARD_PATH, recognized: true, rows: [] }), {});
-  assert.ok(emptyBoard.includes('任务面板暂无任务行'));
-  assert.ok(emptyBoard.includes(boardEntry));
-  assert.ok(!emptyBoard.includes('data-task-filter'));
-
-  // The tab itself is offered as long as the board file exists, so the fallback is reachable from the page.
-  const page = projectPage(makeTaskProject({ path: TASK_BOARD_PATH, recognized: false, rows: [] }), 'feat-1', { mode: 'progress' });
-  assert.ok(page.includes('data-mode="progress" aria-pressed="true"') && page.includes('任务面板版式未识别'));
-});
-
-test('taskProgressView escapes every dynamic text', () => {
-  const rows = [{ title: '<b>归还</b>日期 & 顺延', module: 'circ"ulation', status: 'paused', note: 'A & B < C', updated: '2026-11-1"' }];
-  const html = taskProgressView(makeTaskProject({ path: TASK_BOARD_PATH, recognized: true, rows }), {});
-  assert.ok(html.includes('<span class="task-title">&lt;b&gt;归还&lt;/b&gt;日期 &amp; 顺延</span>'));
-  assert.ok(html.includes('<span class="task-module">circ&quot;ulation</span>'));
-  assert.ok(html.includes('>A &amp; B &lt; C</p>'));
-  assert.ok(html.includes('<span class="task-updated">2026-11-1&quot;</span>'));
-  assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(html), false);
-});
-
-test('taskProgressView opens the progress original from a row with an entry and shows its date and next step inline', () => {
-  const project = makeProject([], {
-    taskBoard: { path: TASK_BOARD_PATH, recognized: true, rows: TASK_ROWS_WITH_PROGRESS },
-    inbox: [INBOX_ITEM],
-  });
-  const html = taskProgressView(project, {});
-  const rows = taskRows(html);
-  const rowTag = row => row.slice(0, row.indexOf('>'));
-
-  // A row with an entry is clickable as a whole and carries the dock selection identity of its file.
-  assert.equal(
-    rowTag(rows[0]),
-    ' data-task-status="not-started" data-task-open="doc" data-ctx-doc="' + RESERVATION_PROGRESS + '" data-ctx-project="proj-1" role="button" tabindex="0"',
-    'the entry row is a focusable button opening its progress file',
-  );
-  // The supplement line sits under the note area: update date, then the next step of the progress file.
-  assert.ok(
-    rows[0].includes('<p class="task-progress">进度文件更新于 2026-11-28 · 下一步：按规格拆分实施票并核对前置依赖</p>'),
-    'the supplement shows the date and the next step',
-  );
-  // A progress file without a 下一步 label shows the date alone (the note above keeps its own wording).
-  assert.ok(rows[1].includes('<p class="task-progress">进度文件更新于 2026-11-27</p>'));
-
-  // A missing progress file is called out on the row and never becomes a jump.
-  assert.ok(rows[2].includes('<p class="task-progress task-progress-missing">进度文件不存在：.agentic-dev/tasks/gone/progress.md</p>'));
-  assert.ok(!rows[2].includes('data-task-open="doc"') && !rows[2].includes('data-ctx-doc'), 'a missing entry is not clickable');
-  // …but its status note still expands from the row.
-  assert.equal(rowTag(rows[2]), ' data-task-status="paused" data-task-open="note" data-task-row="2" role="button" tabindex="0"');
-
-  // A row without an entry toggles its status note from anywhere on the row.
-  assert.equal(rowTag(rows[3]), ' data-task-status="in-progress" data-task-open="note" data-task-row="3" role="button" tabindex="0"');
-  assert.ok(!rows[3].includes('task-progress'), 'no entry, no supplement line');
-  // A row with neither an entry nor a note stays inert.
-  assert.equal(rowTag(rows[4]), ' data-task-status="cancelled"');
-  assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(html), false);
-});
-
-test('taskProgressView truncates a long next step and escapes the supplement line', () => {
-  const longNext = '核'.repeat(100);
-  const rows = [{
-    title: '支持图书预约', module: '', status: 'not-started', note: '', updated: '',
-    progressPath: RESERVATION_PROGRESS,
-    progress: { path: RESERVATION_PROGRESS, title: '进度', updated: '2026-11-2<8', status: 'active', next: longNext + '<b>' },
-  }];
-  const html = taskProgressView(makeProject([], { taskBoard: { path: TASK_BOARD_PATH, recognized: true, rows }, inbox: [INBOX_ITEM] }), {});
-  const line = html.match(/<p class="task-progress">([^<]*)<\/p>/)?.[1] ?? '';
-  assert.ok(line.startsWith('进度文件更新于 2026-11-2&lt;8 · 下一步：'), 'the date is escaped');
-  assert.ok(line.endsWith('…'), 'a long next step is cut off');
-  assert.ok(line.length < 120, 'the supplement stays one short line');
-  assert.ok(!html.includes('<b>'), 'the next step is escaped');
-});
-
-test('taskProgressView lists the progress files missing from the board in a 未上面板的进度 group', () => {
-  const project = makeProject([], {
-    taskBoard: { path: TASK_BOARD_PATH, recognized: true, rows: TASK_ROWS_WITH_PROGRESS },
-    progressFiles: PROGRESS_FILES,
-    inbox: [INBOX_ITEM],
-  });
-  const html = taskProgressView(project, {});
-  assert.ok(html.includes('<h2>未上面板的进度</h2><span class="badge">1</span>'), 'the group counts the unboarded files');
-  const group = html.slice(html.indexOf('未上面板的进度'));
-  // Each row names the file and opens it in the dock; the small line holds the path and the update date.
-  assert.ok(group.includes('data-doc="' + CARD_LOSS_PROGRESS.path + '" data-project="proj-1" title="' + CARD_LOSS_PROGRESS.path + '">支持读者证挂失进度</button>'));
-  assert.ok(group.includes('<small>' + CARD_LOSS_PROGRESS.path + ' · 更新于 2026-11-15</small>'));
-  assert.ok(group.includes('data-ctx-doc="' + CARD_LOSS_PROGRESS.path + '"'), 'the row carries the dock selection identity');
-  // The boarded reservation file is not listed a second time.
-  assert.ok(!group.includes('data-doc="' + RESERVATION_PROGRESS + '"'));
-
-  // Every file on the board: no group at all.
-  const allBoarded = taskProgressView(makeProject([], {
-    taskBoard: { path: TASK_BOARD_PATH, recognized: true, rows: TASK_ROWS_WITH_PROGRESS },
-    progressFiles: [PROGRESS_FILES[1]],
-    inbox: [INBOX_ITEM],
-  }), {});
-  assert.ok(!allBoarded.includes('未上面板的进度'));
-  assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(html), false);
-});
-
-test('taskProgressView shows the unboarded group when the board is missing, and appends it to the unrecognised fallback', () => {
-  // No board file at all: the header has no original entry, the list area says so, and every file is unboarded.
-  const filesOnly = makeProject([], { progressFiles: PROGRESS_FILES, inbox: [INBOX_ITEM] });
-  const html = taskProgressView(filesOnly, {});
-  assert.ok(html.includes('<h2>任务进度</h2>'), 'the view is still titled');
-  assert.ok(!html.includes('任务面板原文'), 'no original entry without a board');
-  assert.ok(html.includes('任务面板不存在'), 'the missing board is called out');
-  assert.ok(html.includes('<h2>未上面板的进度</h2><span class="badge">2</span>'), 'every file is unboarded');
-  const page = projectPage(filesOnly, 'feat-1', { mode: 'progress' });
-  assert.ok(page.includes('任务面板不存在') && page.includes('支持读者证挂失进度'), 'the tab renders the fallback');
-
-  // An unrecognised layout keeps its hint and original entry, with the group appended.
-  const unrecognised = taskProgressView(makeProject([], {
-    taskBoard: { path: TASK_BOARD_PATH, recognized: false, rows: [] },
-    progressFiles: PROGRESS_FILES,
-    inbox: [INBOX_ITEM],
-  }), {});
-  assert.ok(unrecognised.includes('任务面板版式未识别'));
-  assert.ok(unrecognised.includes('data-doc="' + TASK_BOARD_PATH + '" data-project="proj-1" title="' + TASK_BOARD_PATH + '">任务面板原文 ↗</button>'));
-  assert.ok(unrecognised.indexOf('任务面板版式未识别') < unrecognised.indexOf('未上面板的进度'), 'the group follows the fallback hint');
-});
-
-test('app wires the task status chips and note toggles through the click delegation', async () => {
-  const appSource = await publicFile('app.js');
-  const delegation = appSource.slice(appSource.indexOf("document.addEventListener('click'"), appSource.indexOf("main.addEventListener('click'"));
-  for (const attribute of ['[data-task-filter]', '[data-task-note-toggle]']) {
-    assert.ok(delegation.includes(attribute), 'the click delegation knows ' + attribute);
-  }
-  assert.ok(delegation.includes('state.taskFilter = data.taskFilter;'), 'a status chip becomes the task filter');
-  assert.ok(delegation.includes('toggleTaskNote(index)'), 'a toggle opens or closes its note');
-  const toggleNote = appSource.slice(appSource.indexOf('function toggleTaskNote'), appSource.indexOf('function toggleTaskNote') + 300);
-  assert.ok(toggleNote.includes('state.taskNoteExpanded.add(index)') && toggleNote.includes('state.taskNoteExpanded.delete(index)'), 'the toggle flips the note state');
-
-  // The page measures the notes it renders, and measures them again whenever the main column
-  // changes width, be it from the window or from the dock opening, closing or being resized.
-  const paint = appSource.slice(appSource.indexOf('function paint()'), appSource.indexOf('function createSilentRefresher'));
-  assert.ok(paint.includes('syncTaskNoteToggles()'), 'paint measures the clamped notes');
-  const noteObserver = appSource.slice(appSource.indexOf('new ResizeObserver('), appSource.indexOf('.observe(main)') + '.observe(main)'.length);
-  assert.ok(noteObserver.includes('syncTaskNoteToggles()'), 'the notes are measured again on a width change');
-  assert.ok(noteObserver.includes('requestAnimationFrame'), 'the measurement is deferred out of the observer callback so toggling a note cannot re-enter the observer');
-
-  // A clickable task row opens its progress original or toggles its note from the row chrome,
-  // guarded against control clicks and text selections like the issue cards, and the keyboard
-  // activates the focused row.
-  const mainClick = appSource.slice(appSource.indexOf("main.addEventListener('click'"));
-  assert.ok(mainClick.includes('taskRowClickTarget(event.target'), 'the main click listener resolves task rows');
-  assert.ok(appSource.includes("main.addEventListener('keydown'"), 'the keyboard activates a focused task row');
-  const rowTarget = appSource.slice(appSource.indexOf('function taskRowClickTarget'), appSource.indexOf('function taskRowClickTarget') + 500);
-  assert.ok(rowTarget.includes("target.closest('button, a, input, select, textarea')"), 'a control inside the row keeps its own click');
-  // The open progress original highlights its task row like any other list entry.
-  assert.ok(appSource.includes('.task-row[data-ctx-doc]'), 'the selection highlight covers task rows');
-});
-
-test('syncTaskNoteToggles offers expanding exactly under the clamped notes that the two lines cut off', () => {
-  const note = (scrollHeight, clientHeight) => {
-    const toggle = { hidden: false, toggleAttribute(name, force) { this.hidden = force; assert.equal(name, 'hidden'); } };
-    return { el: { scrollHeight, clientHeight, closest: () => ({ querySelector: () => toggle }) }, toggle };
-  };
-  const cut = note(60, 40);
-  const fit = note(40, 40);
-  // It fitted when its toggle was hidden; the window has narrowed since.
-  const narrowed = note(60, 40);
-  narrowed.toggle.hidden = true;
-  const scope = { querySelectorAll: selector => (selector === '.task-note.is-clamped' ? [cut.el, fit.el, narrowed.el] : []) };
-
-  syncTaskNoteToggles(scope);
-
-  assert.deepEqual([cut.toggle.hidden, fit.toggle.hidden, narrowed.toggle.hidden], [false, true, false]);
-});
-
-test('task progress styles live in the stylesheet and clamp the note in CSS only', async () => {
-  const css = await publicFile('style.css');
-  for (const selector of ['.task-row', '.task-head', '.task-name', '.task-title', '.task-module', '.task-note', '.task-note-toggle', '.task-updated']) {
-    assert.ok(css.includes(selector), 'missing stylesheet rule: ' + selector);
-  }
-  assert.match(css, /\.task-note\.is-clamped\s*\{[^}]*-webkit-line-clamp:\s*2/, 'the collapsed note shows two lines');
-  assert.match(css, /\.task-name\s*\{[^}]*min-width:\s*0/, 'the title may shrink beside its badge so a long title wraps instead of widening the row');
-  // The progress supplement and the clickable row states.
-  for (const selector of ['.task-progress', '.task-progress-missing', '.task-row[data-task-open]', '.task-row.is-selected']) {
-    assert.ok(css.includes(selector), 'missing stylesheet rule: ' + selector);
-  }
-  assert.match(css, /\.task-row\[data-task-open\]\s*\{[^}]*cursor:\s*pointer/, 'a clickable row shows the pointer');
 });
 
 const GLOSSARY_FILES = [
@@ -2797,15 +2483,14 @@ const makeGlossaryProject = (glossaryFiles = GLOSSARY_FILES) =>
 const glossaryCards = html => html.split('<article class="panel glossary-card"').slice(1);
 const cardTerm = card => cell(card, /<h3><button class="link"[^>]*>([^<]*)<\/button><\/h3>/);
 
-test('projectPage places the 通用语言表 tab after 任务进度 and before 项目文档, only when language files are on record', () => {
+test('projectPage places the 通用语言表 tab after 收件箱与缺陷 and before 项目文档, only when language files are on record', () => {
   const both = makeProject([], {
-    taskBoard: { path: TASK_BOARD_PATH, recognized: true, rows: TASK_ROWS },
     glossaryFiles: GLOSSARY_FILES,
     inbox: [INBOX_ITEM],
   });
   const page = projectPage(both, 'feat-1', { mode: 'glossary' });
   assert.deepEqual(tabsOf(page), [
-    ['tickets', 'false'], ['graph', 'false'], ['triage', 'false'], ['progress', 'false'], ['glossary', 'true'], ['docs', 'false'],
+    ['tickets', 'false'], ['graph', 'false'], ['triage', 'false'], ['glossary', 'true'], ['docs', 'false'],
   ]);
   assert.ok(page.includes('data-mode="glossary" aria-pressed="true">通用语言表</button>'));
 
@@ -2956,7 +2641,7 @@ test('app wires the glossary search, chips and cards through the delegation and 
   assert.ok(appSource.includes('.glossary-card[data-ctx-doc]'), 'the selection highlight covers glossary cards');
 
   // The glossary view state resets when another project opens.
-  const reset = appSource.slice(appSource.indexOf('state.taskFilter = \'all\';'), appSource.indexOf('state.taskFilter = \'all\';') + 400);
+  const reset = appSource.slice(appSource.indexOf("state.glossaryQuery = '';"), appSource.indexOf("state.glossaryQuery = '';") + 400);
   assert.ok(reset.includes("state.glossaryQuery = '';"), 'the query resets on a project switch');
   assert.ok(reset.includes("state.glossaryCategory = 'all';"), 'the category resets on a project switch');
   assert.ok(reset.includes("state.glossaryFile = 'all';"), 'the file resets on a project switch');
@@ -3013,14 +2698,13 @@ const knowledgeDocTitles = html => knowledgeDocRows(html).map(row => cell(row, /
 
 test('projectPage places the 知识与调研 tab after 通用语言表 and before 项目文档, only when knowledge is on record', () => {
   const both = makeProject([], {
-    taskBoard: { path: TASK_BOARD_PATH, recognized: true, rows: TASK_ROWS },
     glossaryFiles: GLOSSARY_FILES,
     knowledge: { tickets: [KNOWLEDGE_TICKET], knowledgeCount: 2, logCount: 2 },
     inbox: [INBOX_ITEM],
   });
   const page = projectPage(both, 'feat-1', { mode: 'knowledge' });
   assert.deepEqual(tabsOf(page), [
-    ['tickets', 'false'], ['graph', 'false'], ['triage', 'false'], ['progress', 'false'], ['glossary', 'false'], ['knowledge', 'true'], ['docs', 'false'],
+    ['tickets', 'false'], ['graph', 'false'], ['triage', 'false'], ['glossary', 'false'], ['knowledge', 'true'], ['docs', 'false'],
   ]);
   assert.ok(page.includes('data-mode="knowledge" aria-pressed="true">知识与调研</button>'));
 
@@ -3237,9 +2921,7 @@ test('the pressed tab is placed only when the project page is rebuilt, and never
   assert.ok(paint.indexOf('readTabScroll(') < paint.indexOf('main.innerHTML = projectPage('), 'and reads the old position before the page is replaced');
   const place = appSource.slice(appSource.indexOf('function placeTabScroll'), appSource.indexOf('function paint()'));
   assert.ok(!place.includes('scrollIntoView('), 'the position is computed from the boxes, never through scrollIntoView');
-  // A resize or a dock change only measures the notes; clicks that leave the page in place never move the bar.
-  const noteObserver = appSource.slice(appSource.indexOf('new ResizeObserver('), appSource.indexOf('.observe(main)') + '.observe(main)'.length);
-  assert.ok(noteObserver.includes('syncTaskNoteToggles()') && noteObserver.includes('requestAnimationFrame'), 'a width change re-measures the notes one frame later');
+  // Clicks that leave the page in place never move the bar.
   const delegation = appSource.slice(appSource.indexOf("document.addEventListener('click'"), appSource.indexOf("main.addEventListener('click'"));
   assert.ok(!delegation.includes('placeTabScroll(') && !delegation.includes('revealScrollLeft('));
   // The project docs arrive after the page is built and can add a scrollbar that narrows the bar: the tab is
@@ -3388,132 +3070,81 @@ test('medium screens narrow the sidebar while the dock width follows the JS view
   assert.ok(resizeHandler.includes('syncDockWidth()'), 'resizing inside one breakpoint still converges the rendered width');
 });
 
-test('registrationFormMarkup renders collapsible advanced-dirs with desktop pickers, edit echo, and strict CSP', async () => {
-  const addWeb = registrationFormMarkup('project', null, { isDesktop: false });
-  assert.match(addWeb, /<details class="advanced-dirs">/);
-  assert.ok(addWeb.includes('<summary>高级目录映射（可选）</summary>'));
-  for (const name of ['dirInbox', 'dirBugs', 'dirTasks', 'dirKnowledge']) {
-    assert.ok(addWeb.includes('name="' + name + '"'), 'missing field ' + name);
-  }
-  assert.ok(!addWeb.includes('data-pick="dirInbox"'), 'web mode omits desktop folder pickers');
-  assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(addWeb), false, 'strict CSP holds');
-
-  const addDesktop = registrationFormMarkup('project', null, { isDesktop: true });
-  for (const field of ['root', 'dirInbox', 'dirBugs', 'dirTasks']) {
-    assert.ok(addDesktop.includes('data-pick="' + field + '"'), 'desktop mode includes picker for ' + field);
-  }
-
-  const editNoDirs = registrationFormMarkup('project', { id: 'p1', name: '无自定义', root: 'D:/p1' }, { isDesktop: true });
-  assert.match(editNoDirs, /<details class="advanced-dirs">/, 'edit without custom dirs stays collapsed');
-
-  const editWithDirs = registrationFormMarkup('project', {
+test('registrationFormMarkup separates binding, settings, and handoff forms with Cancel buttons and strict CSP', async () => {
+  const project = {
     id: 'p2',
     name: '自定义项目',
     root: 'D:/p2',
-    dirs: { inbox: 'ideas', bugs: 'qa/bugs', tasks: 'work/tasks', knowledge: ['docs/research', 'notes/wiki'] },
-  }, { isDesktop: true });
-  assert.match(editWithDirs, /<details class="advanced-dirs" open>/, 'edit with custom dirs opens by default');
-  assert.ok(editWithDirs.includes('name="dirInbox"') && editWithDirs.includes('value="ideas"'));
-  assert.ok(editWithDirs.includes('name="dirBugs"') && editWithDirs.includes('value="qa/bugs"'));
-  assert.ok(editWithDirs.includes('name="dirTasks"') && editWithDirs.includes('value="work/tasks"'));
-  assert.ok(editWithDirs.includes('docs/research\nnotes/wiki'));
-  assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(editWithDirs), false, 'strict CSP holds');
+    trackerRoots: ['docs/plan'],
+    documents: ['README.md'],
+    allowedLinks: ['docs', '.scratch'],
+    dirs: { inbox: 'ideas', bugs: 'qa/bugs', tasks: 'work/tasks', knowledge: ['docs/research'] },
+  };
 
-  const handoff = registrationFormMarkup('handoff', null, { isDesktop: true });
-  assert.ok(!handoff.includes('advanced-dirs'), 'handoff form omits advanced-dirs');
-
-  const css = await publicFile('style.css');
-  assert.match(css, /\.advanced-dirs\s*\{/, 'advanced-dirs styles exist');
-  const advStart = css.indexOf('.advanced-dirs');
-  assert.match(css.slice(advStart, advStart + 900), /var\(--/, 'advanced-dirs uses theme variables');
-});
-
-test('buildRegistrationPayload nests project dir fields into dirs and preserves handoff payload', () => {
-  const projectPayload = buildRegistrationPayload('projects', {
-    mode: 'edit',
-    id: 'p1',
-    name: '测试',
-    root: 'D:/proj',
-    trackerRoots: '.scratch',
-    documents: 'README.md',
-    dirInbox: 'inbox',
-    dirBugs: 'docs/bugs',
-    dirTasks: '',
-    dirKnowledge: 'docs/research\nresearch',
-  });
-  assert.deepEqual(projectPayload, {
-    mode: 'edit',
-    id: 'p1',
-    name: '测试',
-    root: 'D:/proj',
-    trackerRoots: '.scratch',
-    documents: 'README.md',
-    dirs: {
-      inbox: 'inbox',
-      bugs: 'docs/bugs',
-      tasks: '',
-      knowledge: 'docs/research\nresearch',
-    },
-  });
-  for (const leaked of ['dirInbox', 'dirBugs', 'dirTasks', 'dirKnowledge']) {
-    assert.equal(leaked in projectPayload, false, 'top-level key ' + leaked + ' must not leak');
+  // New project registration: prefilled from global default scan directories, no retired fields.
+  const addWeb = registrationFormMarkup('project', null, { isDesktop: false, defaultScanDirs: ['docs/plan', 'work/plans'] });
+  assert.ok(/<textarea name="trackerRoots" rows="3"[^>]*>docs\/plan\nwork\/plans<\/textarea>/.test(addWeb), 'global defaults prefill trackerRoots');
+  assert.ok(addWeb.includes('data-dismiss="editor"') && addWeb.includes('>取消</button>'), 'new registration has a Cancel button');
+  assert.ok(addWeb.includes('>保存登记</button>'), 'new registration keeps Save button');
+  for (const retired of ['dirInbox', 'dirBugs', 'dirTasks', 'dirKnowledge', 'advanced-dirs', 'name="allowedLinks"', 'name="documents"', 'name="mode"']) {
+    assert.ok(!addWeb.includes(retired), 'new registration omits ' + retired);
   }
+  const addDesktop = registrationFormMarkup('project', null, { isDesktop: true, defaultScanDirs: ['docs/plan'] });
+  assert.ok(addDesktop.includes('data-pick="root"') && !addDesktop.includes('data-pick="dirInbox"'), 'desktop only picks project root');
+  const addBlank = registrationFormMarkup('project', null, { isDesktop: false });
+  assert.ok(/<textarea name="trackerRoots"[^>]*><\/textarea>/.test(addBlank), 'without global defaults trackerRoots starts blank for auto-detect');
 
-  const handoffPayload = buildRegistrationPayload('handoffs', { file: 'D:/tmp/handoff.md' });
-  assert.deepEqual(handoffPayload, { file: 'D:/tmp/handoff.md' });
-});
-
-test('registrationFormMarkup edits the allowed directory links and echoes them one per line', async () => {
-  const addWeb = registrationFormMarkup('project', null, { isDesktop: false });
-  assert.match(addWeb, /<textarea name="allowedLinks" rows="2" placeholder="项目内相对目录，每行一项，如 docs"><\/textarea>/, 'a fresh registration starts blank with the placeholder');
-  assert.ok(addWeb.includes('允许的目录链接（相对路径，每行一个）'), 'the label names the field');
-  assert.ok(addWeb.includes('不写外部绝对路径'), 'the hint restricts input to in-project relative paths');
-  assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(addWeb), false, 'strict CSP holds');
-
-  const edit = registrationFormMarkup('project', {
-    id: 'p9',
-    name: '链接项目',
-    root: 'D:/p9',
-    allowedLinks: ['docs', '.scratch', '.agentic-dev'],
-  }, { isDesktop: true });
-  assert.ok(edit.includes('docs\n.scratch\n.agentic-dev'), 'existing links echo one per line');
+  // Registration edit: binding fields only, Cancel next to Save, plus Remove registration link.
+  const edit = registrationFormMarkup('project', project, { isDesktop: true });
+  assert.ok(edit.includes('name="name"') && edit.includes('value="自定义项目"'), 'edit echoes project name');
+  assert.ok(edit.includes('name="root" readonly value="D:/p2"'), 'edit keeps root readonly');
+  for (const movedToSettings of ['name="trackerRoots"', 'name="documents"', 'name="allowedLinks"']) {
+    assert.ok(!edit.includes(movedToSettings), 'registration edit leaves settings to 项目设置: ' + movedToSettings);
+  }
+  assert.ok(edit.includes('data-remove="project"') && edit.includes('data-dismiss="editor"') && edit.includes('>取消</button>'), 'edit offers Remove, Cancel, Save');
   assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(edit), false, 'strict CSP holds');
 
-  const noLinks = registrationFormMarkup('project', { id: 'p8', name: '无链接', root: 'D:/p8' }, { isDesktop: true });
-  assert.ok(noLinks.includes('<textarea name="allowedLinks" rows="2"'), 'the field renders even without stored links');
-  assert.ok(!noLinks.match(/<textarea name="allowedLinks"[^>]*>[^<]/), 'it echoes empty for registrations without links');
-
-  const stringLinks = registrationFormMarkup('project', { id: 'p7', name: '手改登记', root: 'D:/p7', allowedLinks: 'docs\nnotes' }, { isDesktop: true });
-  assert.ok(stringLinks.includes('docs\nnotes'), 'a hand-edited string registration still echoes line by line');
+  // Project settings: trackerRoots, extra docs, allowed links, hidden identity fields, Cancel + Save settings.
+  const settings = registrationFormMarkup('project-settings', project, { isDesktop: true });
+  assert.ok(settings.includes('data-form-mode="settings"') && settings.includes('data-endpoint="projects"'), 'settings form targets projects endpoint in settings mode');
+  assert.ok(settings.includes('<input type="hidden" name="id" value="p2">'), 'hidden id carried');
+  assert.ok(settings.includes('<input type="hidden" name="root" value="D:/p2">'), 'hidden root carried');
+  assert.ok(settings.includes('<input type="hidden" name="name" value="自定义项目">'), 'hidden name carried');
+  assert.ok(settings.includes('docs/plan</textarea>'), 'trackerRoots echoed in settings');
+  assert.ok(settings.includes('README.md</textarea>'), 'documents echoed in settings');
+  assert.ok(settings.includes('docs\n.scratch</textarea>'), 'allowedLinks echoed in settings');
+  for (const absent of ['dirInbox', 'dirBugs', 'dirTasks', 'dirKnowledge', 'advanced-dirs', 'data-remove="project"']) {
+    assert.ok(!settings.includes(absent), 'project settings omits ' + absent);
+  }
+  assert.ok(settings.includes('data-dismiss="editor"') && settings.includes('>取消</button>') && settings.includes('>保存设置</button>'), 'settings has Cancel and Save settings');
+  assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(settings), false, 'settings strict CSP holds');
 
   const handoff = registrationFormMarkup('handoff', null, { isDesktop: true });
-  assert.ok(!handoff.includes('allowedLinks'), 'handoff form omits the field');
+  assert.ok(handoff.includes('data-pick="file"') && handoff.includes('data-dismiss="editor"'), 'handoff form has file picker and Cancel');
+  assert.ok(!handoff.includes('trackerRoots') && !handoff.includes('allowedLinks'), 'handoff omits project settings fields');
+
+  const css = await publicFile('style.css');
+  assert.ok(!css.includes('.advanced-dirs') && !css.includes('.task-row'), 'retired styles removed from stylesheet');
+  assert.ok(css.includes('.dialog-form') && css.includes('.spec-doc-actions'), 'new form and doc action styles exist');
 });
 
-test('buildRegistrationPayload carries allowedLinks through untouched for the backend to parse', () => {
-  const withLinks = buildRegistrationPayload('projects', {
-    mode: 'edit',
-    id: 'p9',
-    root: 'D:/p9',
-    allowedLinks: 'docs\n.scratch',
-    dirInbox: '',
-    dirBugs: '',
-    dirTasks: '',
-    dirKnowledge: '',
-  });
-  assert.equal(withLinks.allowedLinks, 'docs\n.scratch', 'the textarea string rides along for the backend to parse');
-  const cleared = buildRegistrationPayload('projects', {
-    id: 'p9',
-    root: 'D:/p9',
-    allowedLinks: '',
-    dirInbox: '',
-    dirBugs: '',
-    dirTasks: '',
-    dirKnowledge: '',
-  });
-  assert.equal(cleared.allowedLinks, '', 'clearing the textarea sends an empty string and the backend drops the field');
-  const omitted = buildRegistrationPayload('projects', { id: 'p9', root: 'D:/p9', dirInbox: '', dirBugs: '', dirTasks: '', dirKnowledge: '' });
-  assert.equal('allowedLinks' in omitted, false, 'a payload without the field leaves stored links untouched');
+test('globalSettingsFormMarkup and delegation wire global default scan directories with Cancel', async () => {
+  const html = globalSettingsFormMarkup(['.scratch', 'docs/plan']);
+  assert.ok(html.includes('id="global-settings-form"'), 'form id present');
+  assert.ok(html.includes('<textarea name="defaultScanDirs" rows="4"'), 'generic directory list editor textarea present');
+  assert.ok(html.includes('>.scratch\ndocs/plan</textarea>'), 'stored defaults echoed one per line');
+  assert.ok(html.includes('data-dismiss="editor"') && html.includes('>取消</button>') && html.includes('>保存设置</button>'), 'Cancel and Save buttons present');
+  assert.equal(/style\s*=|\son[a-z]+\s*=/i.test(html), false, 'strict CSP holds');
+
+  const appSource = await publicFile('app.js');
+  assert.ok(appSource.includes('[data-global-settings]') && appSource.includes("'/api/settings/scan-dirs'"), 'global settings button and PUT route wired');
+  assert.ok(appSource.includes('[data-project-settings]') && appSource.includes("openForm('project-settings'"), 'project settings header button wired');
+  assert.ok(appSource.includes("item.action === 'project-settings'"), 'context menu project-settings action wired');
+});
+
+test('buildRegistrationPayload is a plain pass-through and never synthesizes dirs', () => {
+  const input = { mode: 'edit', id: 'p1', root: 'D:/p1', trackerRoots: '.scratch', allowedLinks: 'docs\n.scratch' };
+  assert.deepEqual(buildRegistrationPayload('projects', input), input);
   const handoff = buildRegistrationPayload('handoffs', { file: 'D:/tmp/handoff.md', allowedLinks: 'docs' });
   assert.deepEqual(handoff, { file: 'D:/tmp/handoff.md', allowedLinks: 'docs' }, 'handoff payload stays a plain pass-through');
 });
@@ -3556,7 +3187,7 @@ test('buildAuthorizeLinkPayload preserves the whole registration and never solid
     name: '链接项目',
     documents: ['README.md'],
     trackerRoots: ['docs/plan'],
-    resolvedDirs: { inbox: 'inbox', bugs: 'bugs', tasks: 'tasks', taskBoard: null, knowledge: ['docs/research'] },
+    resolvedDirs: { inbox: 'inbox', bugs: 'bugs', knowledge: ['docs/research'] },
   };
   const payload = buildAuthorizeLinkPayload(base, 'docs');
   assert.deepEqual(payload, {
@@ -3571,12 +3202,8 @@ test('buildAuthorizeLinkPayload preserves the whole registration and never solid
   assert.equal('dirs' in payload, false, 'auto-detected resolvedDirs never become explicit dirs');
   assert.equal('resolvedDirs' in payload, false, 'the payload never carries detected dirs under any key');
 
-  const withDirs = { ...base, dirs: { inbox: 'ideas', knowledge: ['docs/research'] } };
-  assert.deepEqual(buildAuthorizeLinkPayload(withDirs, 'docs').dirs, { inbox: 'ideas', knowledge: ['docs/research'] }, 'explicit dirs ride along untouched');
-  const emptyDirs = { ...base, dirs: {} };
-  assert.equal('dirs' in buildAuthorizeLinkPayload(emptyDirs, 'docs'), false, 'an empty explicit dirs object is omitted');
-  const arrayDirs = { ...base, dirs: ['inbox'] };
-  assert.equal('dirs' in buildAuthorizeLinkPayload(arrayDirs, 'docs'), false, 'a malformed dirs value is never sent back');
+  const withLegacyDirs = { ...base, dirs: { inbox: 'ideas', knowledge: ['docs/research'] } };
+  assert.equal('dirs' in buildAuthorizeLinkPayload(withLegacyDirs, 'docs'), false, 'legacy dirs mappings are never sent back on authorize');
 
   const withLinks = { ...base, allowedLinks: ['.scratch'] };
   assert.deepEqual(buildAuthorizeLinkPayload(withLinks, '.scratch').allowedLinks, ['.scratch'], 'an already-authorized mount is not duplicated');
@@ -3614,12 +3241,39 @@ test('the click delegation wires [data-authorize-link] before the generic branch
   assert.ok(appSource.includes("renderedDockKey = ''"), 'a reload invalidates the rendered dock so the check repaints');
 });
 
-test('triageView, taskProgressView, and knowledgeView reflect resolvedDirs and remove hardcoded .agentic-dev/ hints', () => {
+test('every dock header action attribute is wired into the global click delegation selector', async () => {
+  const appSource = await publicFile('app.js');
+  const selectorLine = appSource.match(/event\.target\.closest\('\[data-accept-ticket\][^']*'\)/)?.[0] ?? '';
+  assert.ok(selectorLine, 'the delegation selector line exists');
+  // Render the header with every optional action enabled, collect its action
+  // attributes, and require each one in the delegation selector. Companion
+  // attributes (values read off an already-matched button, never matched
+  // themselves) are excluded.
+  const { dockHeaderMarkup } = await import('../public/dock.mjs');
+  const headerHtml = dockHeaderMarkup({
+    typeLabel: '文档',
+    title: '示例文档',
+    file: 'D:/proj/doc.md',
+    relFile: 'doc.md',
+    checkProject: 'p1',
+    checkPath: 'doc.md',
+  });
+  const companion = new Set(['data-project']);
+  const attrs = [...new Set([...headerHtml.matchAll(/data-([a-z-]+)=/g)].map(match => 'data-' + match[1]))]
+    .filter(attr => !companion.has(attr));
+  assert.ok(attrs.includes('data-dock-reveal'), 'the header sample carries the reveal action');
+  for (const attr of attrs) {
+    assert.ok(selectorLine.includes('[' + attr + ']'), 'the delegation selector must catch ' + attr);
+  }
+  assert.ok(appSource.includes('} else if (data.dockReveal) {'), 'the reveal branch handles the click');
+  assert.ok(appSource.includes('await desktop.revealFile(data.dockReveal)'), 'the branch calls the desktop reveal bridge');
+});
+
+test('triageView and knowledgeView reflect resolvedDirs and remove hardcoded .agentic-dev/ hints', () => {
   const withResolved = makeProject([], {
     inbox: [{ title: '想法一', path: 'inbox/a.md', mtime: 1000 }],
     bugs: [{ title: '缺陷一', path: 'docs/bugs/b.md', status: 'open', mtime: 1000 }],
-    resolvedDirs: { inbox: 'inbox', bugs: 'docs/bugs', tasks: 'tasks', taskBoard: null, knowledge: ['docs/research', 'research'] },
-    progressFiles: [{ path: 'tasks/f1/progress.md', title: '特性进度', updated: '2026-12-20' }],
+    resolvedDirs: { inbox: 'inbox', bugs: 'docs/bugs', knowledge: ['docs/research', 'research'] },
     knowledge: { tickets: [], knowledgeCount: 0, logCount: 0 },
   });
 
@@ -3631,20 +3285,11 @@ test('triageView, taskProgressView, and knowledgeView reflect resolvedDirs and r
   const withoutResolved = makeProject([], {
     inbox: [{ title: '想法二', path: 'inbox/b.md', mtime: 1000 }],
     bugs: [{ title: '缺陷二', path: 'bugs/c.md', status: 'open', mtime: 1000 }],
-    progressFiles: [{ path: 'tasks/f2/progress.md', title: '无面板进度', updated: '2026-12-20' }],
     knowledge: { tickets: [], knowledgeCount: 0, logCount: 0 },
   });
   const triageGeneric = projectPage(withoutResolved, 'feat-1', { mode: 'triage' });
   assert.ok(triageGeneric.includes('支持自动探测常见目录'));
   assert.ok(!triageGeneric.includes('.agentic-dev/'));
-
-  const progressResolved = taskProgressView(withResolved, {});
-  assert.ok(progressResolved.includes('未在 tasks/ 下找到 _taskboard.md、taskboard.md 或 TASKS.md'));
-  assert.ok(!progressResolved.includes('.agentic-dev/'));
-
-  const progressGeneric = taskProgressView(withoutResolved, {});
-  assert.ok(progressGeneric.includes('支持自动探测常见任务目录并兼容 _taskboard.md、taskboard.md、TASKS.md'));
-  assert.ok(!progressGeneric.includes('.agentic-dev/'));
 
   const emptyKnowledgeResolved = knowledgeView(withResolved, {
     knowledge: { status: 'ready', files: [], dirs: ['docs/research', 'research'], truncated: false, error: '' },
@@ -3670,11 +3315,6 @@ test('triageView, taskProgressView, and knowledgeView reflect resolvedDirs and r
 
 // ── English locale rendering and live language switching ────────────────
 
-const EN_TASK_ROWS = [
-  { title: 'Support reservations', module: 'circulation', status: 'not-started', note: 'Not started', updated: '2026-11-28' },
-  { title: 'Support renewals', module: 'circulation', status: 'in-progress', note: 'In development (next: validate renewal limit)', updated: '2026-11-27' },
-  { title: 'Overdue reminders', module: 'notification', status: 'paused', note: 'Paused (waiting for SMS quota)', updated: '2026-11-26' },
-];
 const EN_GLOSSARY_FILES = [{
   path: 'GLOSSARY.md', name: 'Glossary', recognized: true, categories: ['Circulation'],
   terms: [
@@ -3693,7 +3333,6 @@ const makeEnglishProject = (issues = [], extra = {}) => {
     name: 'Demo Library',
     inbox: [{ title: 'Idea backlog', path: '.agentic-dev/inbox/idea.md', mtime: 1000 }],
     bugs: [{ title: 'Crash on save', path: 'bugs/crash.md', status: 'fixing', mtime: 1700000000000 }],
-    taskBoard: { path: TASK_BOARD_PATH, recognized: true, rows: EN_TASK_ROWS },
     glossaryFiles: EN_GLOSSARY_FILES,
     knowledge: {
       tickets: [makeIssue({ id: '9', name: 'Study reminder timing', path: '.scratch/feat/issues/09-study.md', kind: 'exploration', type: 'research' })],
@@ -3767,11 +3406,12 @@ test('English mode renders project tabs, filter chips, graph controls, spec summ
   project.features[0].mapSections = [{ title: 'Goal', html: '<p>Ship it</p>' }];
 
   const tickets = projectPage(project, 'feat-1', { mode: 'tickets' });
-  for (const tab of ['>Map</button>', '>Tickets</button>', '>Graph</button>', '>Inbox &amp; bugs</button>', '>Progress</button>', '>Glossary</button>', '>Knowledge</button>', '>Docs</button>']) {
+  for (const tab of ['>Map</button>', '>Tickets</button>', '>Graph</button>', '>Inbox &amp; bugs</button>', '>Glossary</button>', '>Knowledge</button>', '>Docs</button>']) {
     assert.ok(tickets.includes(tab), 'missing English tab ' + tab);
   }
   assert.ok(tickets.includes('>View spec ↗</button>'));
-  assert.ok(tickets.includes('>Manage registration</button>'));
+  assert.ok(tickets.includes('>Manage registration</button>') && tickets.includes('>Project settings</button>'));
+  assert.ok(!tickets.includes('data-mode="progress"'));
   assert.ok(tickets.includes('Spec summary'));
   assert.ok(tickets.includes('Created 2026-12-01'));
   assert.ok(tickets.includes('Background research <span class="chip-count">1</span>'));
@@ -3801,17 +3441,9 @@ test('English mode renders project tabs, filter chips, graph controls, spec summ
   assert.ok(!/[\u4e00-\u9fff]/.test(map));
 });
 
-test('English mode renders task progress, glossary, and knowledge facets with locale-neutral untagged filtering', () => {
+test('English mode renders glossary and knowledge facets with locale-neutral untagged filtering', () => {
   setLocale('en');
   const project = makeEnglishProject();
-
-  const progress = taskProgressView(project, {});
-  assert.ok(progress.includes('<h2>Task progress</h2>'));
-  assert.ok(progress.includes('>Open task board ↗</button>'));
-  assert.ok(progress.includes('aria-label="Filter tasks by status"'));
-  assert.ok(progress.includes('Not started'));
-  assert.ok(progress.includes('In development'));
-  assert.ok(!/[\u4e00-\u9fff]/.test(progress));
 
   const glossary = glossaryView(project, {});
   assert.ok(glossary.includes('<h2>Glossary</h2>'));
@@ -3866,12 +3498,18 @@ test('English mode renders feature option groups, handoff age buckets, registrat
   const form = registrationFormMarkup('project', null, { isDesktop: true });
   assert.ok(form.includes('Project name'));
   assert.ok(form.includes('Local folder'));
-  assert.ok(form.includes('Advanced folder mapping (optional)'));
-  assert.ok(form.includes('Inbox folder'));
-  assert.ok(form.includes('Knowledge &amp; research folders'));
+  assert.ok(!form.includes('Advanced folder mapping') && !form.includes('Inbox folder'));
   assert.ok(form.includes('>Browse…</button>'));
   assert.ok(form.includes('>Save</button>'));
+  assert.ok(form.includes('>Cancel</button>'));
   assert.ok(!/[\u4e00-\u9fff]/.test(form));
+
+  const enSettings = registrationFormMarkup('project-settings', { id: 'p1', name: 'Demo Project', root: 'D:/p1', trackerRoots: ['.scratch'], allowedLinks: ['docs'] }, { isDesktop: true });
+  assert.ok(enSettings.includes('>Cancel</button>') && enSettings.includes('>Save settings</button>'));
+  assert.ok(!/[\u4e00-\u9fff]/.test(enSettings));
+  const enGlobal = globalSettingsFormMarkup(['.scratch']);
+  assert.ok(enGlobal.includes('Global default scan directories') && enGlobal.includes('>Cancel</button>'));
+  assert.ok(!/[\u4e00-\u9fff]/.test(enGlobal));
 
   const issuePrompt = buildCheckPrompt(project, '.scratch/demo/issues/01-default.md');
   assert.ok(issuePrompt.startsWith('Please check "First ticket" in "测试项目".\nProject: D:/Demo/proj-1\nTicket: .scratch/demo/issues/01-default.md'));
@@ -4109,97 +3747,63 @@ test('project tree markup renders handle outside link, stable per-project icon a
   }
 });
 
-test('in-progress tickets show a reserved active slot on list cards and graph nodes, apart from the assessment badges', async () => {
-  const work = note => ({ state: 'in-progress', note, updatedAt: '2026-12-26T04:00:00.000Z', source: 'manual' });
+test('generic overlay active slot renders on list cards and graph nodes without legacy in-progress special cases', async () => {
   const assessed = { difficulty: { stars: 3 }, risk: 'high', visibility: 'direct', checkpoint: 'none' };
   const project = makeProject([
-    makeIssue({ id: '1', name: '开发中的票', inProgress: work('ZCode 会话 <A> & "备注"'), assessment: assessed }),
-    makeIssue({ id: '2', name: '未标记的票', assessment: assessed }),
-    makeIssue({ id: '3', name: '待验收的开发中票', status: 'awaiting-human-acceptance', acceptance: true, requiresHumanAcceptance: true, inProgress: work('') }),
-    { ...makeIssue({ id: '4', name: '调研中的探索票', type: 'research' }), kind: 'exploration', inProgress: work('') },
-    makeIssue({ id: '5', name: '已完成票', complete: true, ready: false, actionable: false, status: 'done', inProgress: work('残留') }),
+    makeIssue({
+      id: '1',
+      name: '带只读图层的票',
+      assessment: assessed,
+      overlays: {
+        focus: {
+          active: { label: '本周重点', tone: 'info' },
+          badges: [{ label: 'P0', tone: 'danger' }],
+          tooltipLines: ['说明 <A> & "备注"'],
+        },
+        assessment: {
+          badges: [{ label: '3 星', tone: 'neutral' }],
+        },
+      },
+    }),
+    makeIssue({
+      id: '2',
+      name: '原生未标注票',
+      inProgress: { state: 'in-progress', note: '旧残留' },
+    }),
   ]);
-  project.features[0].assessment = { status: 'valid' };
+  project.overlayLayers = [
+    { id: 'focus', label: '关注', defaultEnabled: true, kind: 'custom', source: 'project' },
+    { id: 'assessment', label: '票据评估', defaultEnabled: true, kind: 'companion-readonly', source: 'builtin' },
+  ];
   const cardOf = (html, id) => (html.match(/<article class="panel issue[^"]*"[^>]*>[\s\S]*?<\/article>/g) ?? [])
     .find(card => card.includes(' data-issue="' + id + '"')) ?? '';
   const leadOf = card => card.match(/<div class="card-top-lead">([\s\S]*?)<\/div><small>/)?.[1] ?? '';
-  const overlaysOf = card => card.match(/<div class="issue-overlays">([\s\S]*?)<\/div>/)?.[1] ?? '';
-  const titleOf = card => card.match(/ title="([^"]*)"/)?.[1] ?? '';
 
   for (const mode of ['tickets', 'graph']) {
     const html = projectPage(project, 'feat-1', { mode });
     const marked = cardOf(html, '1');
-    assert.match(marked, /^<article class="panel issue is-overlay-active overlay-active-accent is-in-progress" data-issue="1"/, mode + ': a marked card carries the generic active overlay class');
-    // The active badge leads the badge row (after the graph drag handle);
-    // the overlay badges keep their own row below the title.
-    assert.match(leadOf(marked), /^(?:<button[^>]*>⋮⋮<\/button>)?<span class="badge overlay-active overlay-tone-accent">开发中<\/span><span class="badge/, mode + ': the active badge leads the badge row');
-    assert.doesNotMatch(leadOf(marked), /星|风险/, mode + ': assessment badges never share the badge row');
-    assert.match(overlaysOf(marked), /3 星/, mode + ': the overlay badge row is still there');
-    assert.doesNotMatch(overlaysOf(marked), /开发中/, mode + ': the active badge never joins the overlay badge row');
-    // A work note is a plain-text tooltip line under the path, never card text.
-    assert.equal(titleOf(marked), '.scratch/demo/issues/01-default.md\nZCode 会话 &lt;A&gt; &amp; &quot;备注&quot;', mode);
-    assert.equal(marked.split('ZCode 会话').length - 1, 1, mode + ': the note appears once, in the tooltip');
-    assert.doesNotMatch(marked, /<A>/, mode + ': the note never reaches the markup unescaped');
+    assert.match(marked, /^<article class="panel issue is-overlay-active overlay-active-info" data-issue="1"/, mode);
+    assert.doesNotMatch(marked, /is-in-progress/, mode + ': no legacy in-progress class');
+    assert.match(leadOf(marked), /<span class="badge overlay-active overlay-tone-info">本周重点<\/span>/, mode);
+    assert.ok(marked.includes('说明 &lt;A&gt; &amp; &quot;备注&quot;'), mode);
+    assert.doesNotMatch(cardOf(html, '2'), /is-overlay-active|is-in-progress|旧残留/, mode);
 
-    assert.match(cardOf(html, '2'), /^<article class="panel issue" data-issue="2"/, mode + ': an unmarked card keeps its markup');
-    assert.doesNotMatch(cardOf(html, '2'), /is-overlay-active|overlay-active/, mode);
-    assert.equal(titleOf(cardOf(html, '2')), '.scratch/demo/issues/01-default.md', mode + ': no note, no tooltip line');
-
-    const waiting = cardOf(html, '3');
-    assert.match(waiting, /^<article class="panel issue is-overlay-active overlay-active-accent is-in-progress"/, mode + ': a ticket waiting for acceptance keeps the mark');
-    assert.match(leadOf(waiting), /<span class="badge overlay-active overlay-tone-accent">开发中<\/span><span class="badge[^"]*">[^<]*<\/span><span class="badge amber">/, mode);
-    assert.equal(titleOf(waiting), '.scratch/demo/issues/01-default.md', mode + ': an empty note adds no tooltip line');
-
-    const exploration = cardOf(html, '4');
-    assert.match(leadOf(exploration), /<span class="badge overlay-active overlay-tone-accent">开发中<\/span>[\s\S]*<span class="badge issue-type/, mode + ': exploration tickets show the mark beside their type badge');
-
-    // A settled ticket never shows a mark, even if a stale state is still attached.
-    assert.match(cardOf(html, '5'), /^<article class="panel issue" data-issue="5"/, mode);
-    assert.doesNotMatch(cardOf(html, '5'), /is-overlay-active|in-progress|残留/, mode);
-    assert.doesNotMatch(html, /\sstyle=|\son[a-z]+\s*=/i, mode + ': no inline styles or handlers');
-
-    // Disabling the in-progress layer hides the active slot on both list cards and graph nodes.
-    const hiddenWork = projectPage(project, 'feat-1', { mode, overlayPrefs: { 'in-progress': false } });
-    assert.doesNotMatch(cardOf(hiddenWork, '1'), /is-overlay-active|overlay-active/, mode + ': hiding in-progress layer clears active slot');
+    const hiddenFocus = projectPage(project, 'feat-1', { mode, overlayPrefs: { focus: false } });
+    assert.doesNotMatch(cardOf(hiddenFocus, '1'), /is-overlay-active|本周重点/, mode);
   }
 
-  // The overview lists offer the same context menu, so their rows reflect the mark too.
   const overview = renderOverview({ projects: [project], actionableOpen: true, humanOpen: true });
-  assert.match(overview, /待验收的开发中票[\s\S]{0,700}?<div class="actions"><span class="badge in-progress">开发中<\/span>/);
-  assert.match(overview, /未标记的票[\s\S]{0,700}?<div class="actions"><span class="badge(?! in-progress)/);
-
-  const previous = getLocale();
-  try {
-    setLocale('en');
-    assert.match(cardOf(projectPage(project, 'feat-1', { mode: 'tickets' }), '1'), /<span class="badge overlay-active overlay-tone-accent">In progress<\/span>/);
-  } finally {
-    setLocale(previous);
-  }
-
-  // Wiring: the menu receives the ticket record, both actions reach the API,
-  // and the confirmed state is applied before the repaint.
-  const [appSource, style] = await Promise.all([publicFile('app.js'), publicFile('style.css')]);
-  assert.match(appSource, /const issue = docEl\.dataset\.ctxKind === 'issue' \? findDockRecord\(project, \{ type: 'issue', path: relPath \}\)\?\.record : null;/);
-  assert.match(appSource, /buildDocMenuItems\(\{[\s\S]*?\bissue,[\s\S]*?hasCheckPrompt,/);
-  assert.match(appSource, /await setTicketWork\(item\.payload\.projectId, item\.payload\.path, undefined, item\.payload\.state\);\s*\} else if \(item\.action === 'ticket-work-clear'\) \{\s*await clearTicketWork\(item\.payload\.projectId, item\.payload\.path\);/);
-  assert.match(appSource, /async function setTicketWork\(projectId, ticketPath, note = undefined, stateId = undefined\) \{[\s\S]*?api\('\/api\/ticket-in-progress', \{\s*method: 'PUT'/);
-  assert.match(appSource, /function settleTicketWork\(projectId, ticketPath, workState, message\) \{\s*applyTicketWorkState\(projectId, ticketPath, workState\);\s*paint\(\);\s*void refresher\.trigger\(\);/, 'the confirmed state is applied before the repaint and then reconciled');
-  assert.match(style, /\.issue\.is-overlay-active::before,\s*\.issue\.is-in-progress::before\s*\{/);
-  assert.match(style, /\.badge\.in-progress\s*\{/);
+  assert.doesNotMatch(overview, /badge in-progress/);
 });
 
-test('custom overlay menu, +N overflow badge, work-states dialog and AI guide dialog render cleanly under strict CSP', async () => {
+test('two-tier overlay menu stays visible when empty, labels user/project sources in both languages and renders safe onboarding guide', async () => {
   const {
     buildCustomOverlayAiPrompt,
     customOverlayGuideDialogMarkup,
     overlayBadgesMarkup,
     overlayMenuMarkup,
-    workStatesDialogMarkup,
   } = await import('../public/overlays.mjs');
-  const { buildTicketWorkItems } = await import('../public/context-menu.mjs');
-  const { dockInteractiveMarkup } = await import('../public/dock.mjs');
 
-  // Overflow badge markup
   const overflowHtml = overlayBadgesMarkup([
     { label: 'P0', tone: 'danger' },
     { label: '★★ 2 星', tone: 'neutral' },
@@ -4207,65 +3811,44 @@ test('custom overlay menu, +N overflow badge, work-states dialog and AI guide di
   ], 2);
   assert.match(overflowHtml, /class="badge overlay-badge overlay-overflow overlay-tone-neutral"[^>]*>\+2<\/span>/);
 
-  // Overlay menu shows custom layer source badge and footer management entries
-  const menuHtml = overlayMenuMarkup([
-    { id: 'in-progress', label: '本地工作状态', defaultEnabled: true },
+  setLocale('zh-CN');
+  const emptyZh = overlayMenuMarkup([], {}, true);
+  assert.match(emptyZh, /data-overlay-menu-toggle="true"/);
+  assert.match(emptyZh, /data-overlay-custom-guide="true"/);
+  assert.doesNotMatch(emptyZh, /data-overlay-manage-states/);
+  assert.match(emptyZh, /尚未接入附加图层定义/);
+
+  const menuZh = overlayMenuMarkup([
+    { id: 'focus', label: '关注', defaultEnabled: true, source: 'user' },
     { id: 'sprint-plan', label: '迭代排期', defaultEnabled: true, source: 'project' },
-    { id: 'personal', label: '个人标记', defaultEnabled: true, source: 'local' },
   ], {}, true);
-  assert.match(menuHtml, /规格旁/);
-  assert.match(menuHtml, /本机/);
-  assert.match(menuHtml, /data-overlay-manage-states="true"/);
-  assert.match(menuHtml, /data-overlay-custom-guide="true"/);
+  assert.match(menuZh, /用户级/);
+  assert.match(menuZh, /项目级/);
+  assert.doesNotMatch(menuZh, /data-overlay-manage-states/);
 
-  // Context menu expands flat switch items when multiple custom states exist
-  const workStates = [
-    { id: 'in-progress', label: '开发中', tone: 'accent' },
-    { id: 'waiting-api', label: '待联调', tone: 'warn' },
-    { id: 'paused', label: '暂缓', tone: 'neutral' },
-  ];
-  const openIssue = makeIssue({ id: '1', path: '.scratch/demo/issues/01.md', complete: false, cancelled: false });
-  const unmarkedItems = buildTicketWorkItems({ project: { id: 'p1' }, rel: openIssue.path, kind: 'issue', issue: openIssue, workStates });
-  assert.deepEqual(unmarkedItems.map(i => i.payload.state), ['in-progress', 'waiting-api', 'paused']);
+  setLocale('en');
+  const menuEn = overlayMenuMarkup([
+    { id: 'focus', label: 'Focus', defaultEnabled: true, source: 'user' },
+    { id: 'sprint-plan', label: 'Sprint Plan', defaultEnabled: true, source: 'project' },
+  ], {}, true);
+  assert.match(menuEn, /User/);
+  assert.match(menuEn, /Project/);
+  assert.match(overlayMenuMarkup([], {}, true), /No overlay definitions loaded/);
 
-  const markedIssue = makeIssue({
-    id: '1',
-    path: '.scratch/demo/issues/01.md',
-    complete: false,
-    cancelled: false,
-    inProgress: { state: 'waiting-api', label: '待联调', tone: 'warn', note: '等接口', updatedAt: '2026-12-28T06:00:00Z', source: 'manual' },
-  });
-  const markedItems = buildTicketWorkItems({ project: { id: 'p1' }, rel: markedIssue.path, kind: 'issue', issue: markedIssue, workStates });
-  assert.deepEqual(markedItems.filter(i => i.action === 'ticket-work-set').map(i => i.payload.state), ['in-progress', 'paused']);
-  assert.ok(markedItems.some(i => i.action === 'ticket-work-clear'));
-
-  // Dock interactive bar offers state switcher dropdown and handles deleted state safely
-  const barHtml = dockInteractiveMarkup({ projectId: 'p1', issue: markedIssue, workStates });
-  assert.match(barHtml, /data-work-state-select/);
-  assert.match(barHtml, /class="dock-in-progress overlay-tone-warn"/);
-  const deletedIssue = makeIssue({
-    id: '2',
-    path: '.scratch/demo/issues/02.md',
-    complete: false,
-    cancelled: false,
-    inProgress: { state: 'old-state', label: '旧自定义态', tone: 'info', note: '保留备注', updatedAt: '2026-12-28T06:00:00Z', source: 'manual' },
-  });
-  const deletedBar = dockInteractiveMarkup({ projectId: 'p1', issue: deletedIssue, workStates });
-  assert.match(deletedBar, /旧自定义态（已移除）/);
-  assert.match(deletedBar, /保留备注/);
-
-  // Dialog markups escape untrusted text and emit zero inline styles/handlers
-  const statesDialog = workStatesDialogMarkup(workStates);
   const guideDialog = customOverlayGuideDialogMarkup({
     project: { id: 'p1', name: 'Demo <script>' },
-    feature: { id: '.scratch/demo' },
-    isDesktop: true,
-    localDir: 'C:/Users/demo/overlays/p1',
     diagnostics: [{ layerId: 'broken', tone: 'danger', text: 'bad <img>' }],
+    locale: 'en',
   });
-  const aiPrompt = buildCustomOverlayAiPrompt({ projectName: 'Demo', featureId: '.scratch/demo', targetMode: 'project' });
-  assert.ok(aiPrompt.includes('.scratch/demo/overlays/<layer-name>.json'));
-  assert.ok(guideDialog.includes('data-open-local-overlays="p1"'));
+  const userPrompt = buildCustomOverlayAiPrompt({ projectName: 'Demo', targetMode: 'user', locale: 'en' });
+  const projectPrompt = buildCustomOverlayAiPrompt({ projectName: 'Demo', targetMode: 'project', locale: 'en' });
+  assert.ok(userPrompt.includes('~/.matt-deck/overlays/<layer-name>.json'));
+  assert.ok(projectPrompt.includes('<projectRoot>/.matt-deck/overlays/<layer-name>.json'));
+  assert.ok(projectPrompt.includes('.scratch/<feature>/issues/<NN>-<slug>.md'));
+  assert.ok(guideDialog.includes('~/.matt-deck/overlays/'));
+  assert.ok(guideDialog.includes('&lt;projectRoot&gt;/.matt-deck/overlays/'));
   assert.ok(guideDialog.includes('bad &lt;img&gt;'));
-  assert.doesNotMatch(statesDialog + guideDialog + barHtml + menuHtml + overflowHtml, /\sstyle=|\son[a-z]+\s*=/i);
+  assert.doesNotMatch(guideDialog, /data-open-local-overlays/);
+  assert.doesNotMatch(emptyZh + menuZh + menuEn + guideDialog + overflowHtml, /\sstyle=|\son[a-z]+="/i);
+  setLocale('zh-CN');
 });

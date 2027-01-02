@@ -2,6 +2,7 @@ import { createHandoffUnread, createTicketUnread } from './unread.mjs';
 import {
   isActionable,
   issueAction,
+  needsStatusReview,
 } from './actions.mjs';
 import {
   computeCapabilityCoverage,
@@ -15,9 +16,7 @@ import {
   clampMenuPosition,
   joinAbsPath,
   normalizeRelPath,
-  toProjectRelativeDir,
-} from './context-menu.mjs';
-import {
+} from './context-menu.mjs';import {
   buildDocTree,
   collectFolderPaths,
   docTreeBodyMarkup,
@@ -35,18 +34,18 @@ import {
   decodeDetailSegment,
   decisionBoardMarkup,
   decisionRecords,
+  docQuickActionsMarkup,
   docTocMarkup,
   dockCollapsedMarkup,
   dockEmptyMarkup,
   dockHeaderMarkup,
-  dockInteractiveMarkup,
+  dockInteractiveOverlaysMarkup,
   dockOverlaySectionsMarkup,
   dockResizeHandleMarkup,
   dockTypeBadge,
   dockWidthLimit,
   encodeDetailSegment,
   inboxDetailMarkup,
-  inProgressBadge,
   issueDetailMarkup,
   isRecordDetailType,
   issueTypeBadge,
@@ -58,7 +57,6 @@ import {
   skillNodeDetailMarkup,
   writeDockPrefs,
   writeGraphCollapsed,
-  workStateSignature,
 } from './dock.mjs';
 import {
   clampZoom,
@@ -72,8 +70,6 @@ import {
   isCheckingIssue,
   issueStatusMeta,
   issueTypeMeta,
-  TASK_STATUSES,
-  taskStatusMeta,
 } from './graph.mjs';
 import { uiIcon } from './icons.mjs';
 import {
@@ -89,19 +85,26 @@ import {
   toggleLocale,
 } from './i18n.mjs';
 import {
-  OVERLAY_MAX_WORK_STATES,
+  OVERLAY_CARD_MAX_ROWS,
+  OVERLAY_GRAPH_MAX_ROWS,
+  computeHorizontalFit,
+  computeRowVisibility,
   customOverlayGuideDialogMarkup,
+  effectiveOverlayPrefs,
+  formatOverlayMoreItems,
+  formatOverlayMoreLayers,
   isOverlayLayerEnabled,
+  moveOverlayLayer,
   overlayActiveMarkup,
-  overlayBadgesMarkup,
   overlayDiagnosticsMarkup,
   overlayMenuMarkup,
+  overlayRowsMarkup,
   projectOverlayLayers,
   readOverlayPrefs,
+  readProjectOverlayPrefs,
   resolveIssueOverlays,
-  workStateRowMarkup,
-  workStatesDialogMarkup,
   writeOverlayPrefs,
+  writeProjectOverlayPrefs,
 } from './overlays.mjs';
 import {
   DEFAULT_STATUSES,
@@ -115,6 +118,7 @@ import {
   shouldHandleSearchShortcut,
 } from './search.mjs';
 import {
+  formatBytes,
   formatVersionTrigger,
   renderUpdateDialogMarkup,
 } from './update-dialog.mjs';
@@ -126,6 +130,7 @@ const main = $('#main');
 const state = {
   projects: [],
   handoffs: [],
+  defaultScanDirs: [],
   searchIndex: [],
   searchQuery: '',
   searchResults: [],
@@ -140,9 +145,6 @@ const state = {
   issueFilter: 'all',
   issueQuery: '',
   decisionFilter: 'all',
-  // Status the 任务进度 tab is narrowed to (`all` or a task status) and the task rows whose note is expanded.
-  taskFilter: 'all',
-  taskNoteExpanded: new Set(),
   // Search query, category and file the 通用语言表 tab is narrowed to (`all` for the latter two).
   glossaryQuery: '',
   glossaryCategory: 'all',
@@ -178,8 +180,8 @@ const state = {
   dock: readDockPrefs(hasDom ? localStorage : undefined),
   dockGraphCollapsed: hasDom ? readGraphCollapsed(localStorage) : false,
   overlayPrefs: readOverlayPrefs(hasDom ? localStorage : undefined),
+  projectOverlayPrefs: readProjectOverlayPrefs(hasDom ? localStorage : undefined),
   overlayMenuOpen: false,
-  workStates: [],
   dockAnchor: '',
   revealSelected: false,
 };
@@ -259,7 +261,7 @@ const icon = (seed, size = '') => {
 const allIssues = project => (project?.features ?? []).flatMap(feature => feature.issues ?? []);
 const checking = isCheckingIssue;
 const blocked = issue => !issue.complete && !issue.cancelled && (issue.waiting.length || checking(issue));
-const needsAttention = issue => issue.acceptance || issue.decision;
+const needsAttention = issue => issue.acceptance || issue.decision || needsStatusReview(issue);
 // Progress counts exclude cancelled tickets from the denominator: work that
 // was decided against is not pending work, so a spec or project whose tickets
 // are all complete or cancelled shows a full bar instead of a fake remainder.
@@ -329,112 +331,6 @@ async function api(url, options = {}) {
 }
 
 const mutate = (endpoint, body) => api('/api/' + endpoint, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-
-function resolveClientWorkState(workState) {
-  const id = String(workState?.state || 'in-progress');
-  const states = Array.isArray(state.workStates) ? state.workStates : [];
-  const matched = states.find(item => item?.id === id);
-  if (matched) return { id: matched.id, label: matched.label, tone: matched.tone || 'accent', deleted: false };
-  const label = String(workState?.label || '').trim() || t('ticketInProgress.badge');
-  const deleted = states.length > 0 && id !== 'in-progress';
-  const tone = deleted ? 'neutral' : (workState?.tone || 'accent');
-  return { id, label, tone, deleted };
-}
-
-// Apply a work state the API just confirmed to the loaded ticket record.
-function applyTicketWorkState(projectId, ticketPath, workState) {
-  const project = state.projects.find(item => item.id === projectId);
-  const issue = project && findDockRecord(project, { type: 'issue', path: ticketPath })?.record;
-  if (!issue) return;
-  if (workState) {
-    issue.inProgress = workState;
-    const resolved = resolveClientWorkState(workState);
-    const note = String(workState.note ?? '').trim();
-    const label = resolved.label;
-    const tone = resolved.tone;
-    const updatedAt = String(workState.updatedAt ?? '');
-    const tooltipLines = [];
-    if (note) tooltipLines.push(note);
-    if (updatedAt) tooltipLines.push(t('ticketInProgress.updatedAt', { time: formatDateTime(updatedAt) }));
-    issue.overlays = {
-      ...(issue.overlays ?? {}),
-      'in-progress': {
-        active: { label, tone, ...(note ? { tooltip: note } : {}) },
-        ...(tooltipLines.length ? { tooltipLines } : {}),
-        dockInteractive: {
-          kind: 'in-progress',
-          active: true,
-          stateId: resolved.id,
-          ...(resolved.deleted ? { deleted: true } : {}),
-          label,
-          tone,
-          note,
-          updatedAt,
-          maxLength: 200,
-        },
-      },
-    };
-  } else {
-    delete issue.inProgress;
-    if (issue.overlays) {
-      const { 'in-progress': omitted, ...rest } = issue.overlays;
-      if (Object.keys(rest).length) issue.overlays = rest;
-      else delete issue.overlays;
-    }
-  }
-}
-
-// Follow-up of a confirmed work-state change: the loaded ticket takes the new
-// state at once, so cards, graph nodes and the dock bar follow without waiting
-// for the next snapshot; a quiet refresh then reconciles the whole deck with
-// the server, automatic cleanup included.
-function settleTicketWork(projectId, ticketPath, workState, message) {
-  applyTicketWorkState(projectId, ticketPath, workState);
-  paint();
-  void refresher.trigger();
-  toast(message);
-}
-
-// Both calls below touch only the workbench-local overlay, never a project. A
-// refused request (a settled ticket, an unreadable project) is reported and
-// changes nothing; each resolves to true when the server took the change.
-
-// Mark a ticket with a local work state, or save its one-line work note when `note` is given.
-async function setTicketWork(projectId, ticketPath, note = undefined, stateId = undefined) {
-  try {
-    const result = await api('/api/ticket-in-progress', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        projectId,
-        path: ticketPath,
-        ...(note !== undefined ? { note } : {}),
-        ...(stateId ? { state: stateId } : {}),
-      }),
-    });
-    settleTicketWork(projectId, ticketPath, result.inProgress, note !== undefined ? t('ticketInProgress.noteSaved') : t('ticketInProgress.marked'));
-    return true;
-  } catch (error) {
-    toast(error.message);
-    return false;
-  }
-}
-
-// Clear the mark of a ticket.
-async function clearTicketWork(projectId, ticketPath) {
-  try {
-    await api('/api/ticket-in-progress/clear', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ projectId, path: ticketPath }),
-    });
-    settleTicketWork(projectId, ticketPath, undefined, t('ticketInProgress.cleared'));
-    return true;
-  } catch (error) {
-    toast(error.message);
-    return false;
-  }
-}
 
 function toast(message) {
   $('#toast').textContent = message;
@@ -533,7 +429,7 @@ const ONBOARDING_DOC_KEYS = [
   ['.scratch/*/issues/', 'onboarding.docIssues'],
   ['docs/adr/', 'onboarding.docAdr'],
   ['GLOSSARY.md', 'onboarding.docGlossary'],
-  ['inbox/ · bugs/ · tasks/ · docs/research/', 'onboarding.docTriage'],
+  ['inbox/ · bugs/ · docs/research/', 'onboarding.docTriage'],
 ];
 
 function onboardingOverview() {
@@ -598,7 +494,7 @@ function renderOverview(viewState = state) {
   // row keeps the issue context menu and dock detail.
   const trackedTone = action => action.id === 'waiting' ? 'red' : action.id === 'checking' ? 'amber'
     : action.id === 'awaiting-acceptance' ? 'amber' : action.id === 'awaiting-decision' ? 'purple'
-    : action.id === 'awaiting-human' ? 'blue' : 'cyan';
+    : action.id === 'awaiting-review' ? 'amber' : action.id === 'awaiting-human' ? 'blue' : 'cyan';
   const trackedRow = ({project,feature,issue,action}) => {
     const raw = statuses[issue.canonicalStatus] || statuses[issue.status] || issue.status || t('common.unrecorded');
     const tone = trackedTone(action);
@@ -611,7 +507,7 @@ function renderOverview(viewState = state) {
       '<small>' + esc(feature.name) + '</small>' +
       '<small>' + esc(t('dock.rawStatus', { status: raw })) + '</small>' +
       action.reasons.map(reason => '<small class="row-reason">' + esc(reason) + '</small>').join('') +
-      '</div><div class="actions">' + inProgressBadge(issue) + badges(action.label,tone) + (issue.requiresHumanAcceptance ? badges(t('common.requiresHumanAcceptance'),'amber') : '') + '</div></div>';
+      '</div><div class="actions">' + badges(action.label,tone) + (issue.requiresHumanAcceptance ? badges(t('common.requiresHumanAcceptance'),'amber') : '') + '</div></div>';
   };
   // Cross-project lists (可开工/等前置/依赖待核对/等人处理) group their rows
   // by project so tickets from different projects never blur together: each
@@ -673,6 +569,15 @@ function issueState(issue) {
   return badges(label, tone);
 }
 
+// Tickets with a written implementation/acceptance record but a non-terminal
+// status already show 状态待核对; other non-terminal statuses (ready-for-human,
+// blocked, claimed...) carry a separate badge so done work stays recognisable.
+function recordBadge(issue) {
+  if (!needsStatusReview(issue)) return '';
+  const { label } = issueStatusMeta(issue, statuses);
+  return label === t('status.awaitingReview') ? '' : badges(t('common.hasImplementationRecord'), 'amber');
+}
+
 const issueActionButton = (attrs, iconName, label, title = '') =>
   '<button type="button" class="icon issue-action" ' + attrs + ' aria-label="' + esc(label) + '" title="' + esc(title || label) + '">' +
   uiIcon(iconName) + '</button>';
@@ -717,15 +622,15 @@ function issueCard(project, feature, issue, { draggable = false, overlayPrefs = 
   const slots = resolveIssueOverlays(issue, { prefs: overlayPrefs, layers: overlayLayers });
   const tooltip = docTooltip(project.id, issue.path, slots.tooltipLines.length ? [issue.path, ...slots.tooltipLines].join('\n') : '');
   const activeClass = slots.active
-    ? ' is-overlay-active overlay-active-' + esc(slots.active.tone) + (slots.activeLayerId === 'in-progress' ? ' is-in-progress' : '')
+    ? ' is-overlay-active overlay-active-' + esc(slots.active.tone)
     : '';
   const overlaySearchAttr = slots.searchText ? ' data-overlay-search="' + esc(slots.searchText) + '"' : '';
   return '<article class="panel issue' + activeClass + '" data-issue="' + esc(issue.id) + '" data-filters="' + esc(issueFilterTags(issue).join(' ')) + '" data-ctx-doc="' + esc(issue.path) + '" data-ctx-project="' + esc(project.id) + '" data-ctx-kind="issue" data-ctx-issue-kind="' + esc(issue.kind) + '"' + mapAttr +
     overlaySearchAttr +
-    (tooltip ? ' title="' + esc(tooltip) + '"' : '') + '><div class="card-top"><div class="card-top-lead">' + handle + overlayActiveMarkup(slots.active) + issueState(issue) + (issue.requiresHumanAcceptance && !issue.complete && !issue.cancelled ? badges(t('common.requiresHumanAcceptance'),'amber') : '') + issueTypeBadge(issue.type) + '</div><small>' +
+    (tooltip ? ' title="' + esc(tooltip) + '"' : '') + '><div class="card-top"><div class="card-top-lead">' + handle + overlayActiveMarkup(slots.active) + issueState(issue) + recordBadge(issue) + (issue.requiresHumanAcceptance && !issue.complete && !issue.cancelled ? badges(t('common.requiresHumanAcceptance'),'amber') : '') + issueTypeBadge(issue.type) + '</div><small>' +
     cardMeta + '</small></div><h3>' +
     doc(issue.name,project.id,issue.path,'link','','issue') + '</h3><small>' + esc(t('dock.rawStatus', { status: rawStatus })) + '</small>' +
-    overlayBadgesMarkup(slots.badges, slots.overflowCount) +
+    overlayRowsMarkup(slots.rows, { compact: draggable, projectId: project.id, issuePath: issue.path }) +
     (deps ? '<div class="deps">' + deps + '</div>' : '') +
     issueActionsMarkup(project, issue) + '</article>';
 }
@@ -812,6 +717,7 @@ const featureKindOf = feature => (feature?.kind === null ? 'tickets' : FEATURE_T
 const ATTENTION_NOTES = [
   ['awaiting-acceptance', 'project.noteAwaitingAcceptance'],
   ['awaiting-decision', 'project.noteAwaitingDecision'],
+  ['awaiting-review', 'project.noteAwaitingReview'],
   ['awaiting-human', 'project.noteAwaitingHuman'],
 ];
 
@@ -939,116 +845,6 @@ function triageView(project) {
   return parts.join('');
 }
 
-// One task board row. The note is held by the two-line clamp until expanded; a
-// note that only repeats the status badge is not shown a second time. The expand
-// toggle sits below the note, never beside it: a toggle that took width from the
-// note could make a fitting note look cut off and then keep itself shown.
-// A row whose progress file is on disk opens it from anywhere on the row; a row
-// without an entry toggles its status note instead. Both are focusable buttons;
-// the note's own toggle keeps its click to itself.
-function taskRow(row, index, expanded, projectId) {
-  const meta = taskStatusMeta(row.status);
-  const note = row.note && row.note !== meta.label ? row.note : '';
-  const toggle = note
-    ? '<button type="button" class="link task-note-toggle" data-task-note-toggle="' + index + '" aria-expanded="' + expanded +
-      '" aria-controls="task-note-' + index + '">' + esc(expanded ? t('common.collapse') : t('common.expand')) + '</button>'
-    : '';
-  const progress = row.progress;
-  const openable = progress && !progress.missing
-    ? ' data-task-open="doc" data-ctx-doc="' + esc(progress.path) + '" data-ctx-project="' + esc(projectId) + '" role="button" tabindex="0"'
-    : (note ? ' data-task-open="note" data-task-row="' + index + '" role="button" tabindex="0"' : '');
-  const supplement = progress
-    ? (progress.missing
-      ? '<p class="task-progress task-progress-missing">' + esc(t('task.missingFile', { path: progress.path })) + '</p>'
-      : '<p class="task-progress">' + esc(t('task.fileUpdated', { date: progress.updated || t('common.unknownDate') })) +
-        (progress.next ? ' · ' + esc(t('task.nextStep', { text: truncateText(progress.next, 80) })) : '') + '</p>')
-    : '';
-  return '<div class="task-row" data-task-status="' + meta.id + '"' + openable + '><div class="task-body">' +
-    '<div class="task-head"><span class="task-name">' + badges(meta.label, meta.tone) + '<span class="task-title">' + esc(row.title) + '</span></span>' +
-    (row.module ? '<span class="task-module">' + esc(row.module) + '</span>' : '') + '</div>' +
-    (note ? '<p class="task-note ' + (expanded ? 'is-expanded' : 'is-clamped') + '" id="task-note-' + index + '">' + esc(note) + '</p>' + toggle : '') +
-    supplement +
-    '</div>' +
-    (row.updated ? '<div class="task-side"><span class="task-updated">' + esc(row.updated) + '</span></div>' : '') +
-    '</div>';
-}
-
-/** One line of at most `limit` characters, cut with a trailing ellipsis. */
-function truncateText(text, limit) {
-  const clean = String(text ?? '');
-  return clean.length > limit ? clean.slice(0, limit).trimEnd() + '…' : clean;
-}
-
-/**
- * Content of the 任务进度 tab, rendered from the scan record's task board and
- * progress file census. The view state narrows the list to one status
- * (`taskFilter`) and holds the rows whose status note is expanded
- * (`taskNoteExpanded`, by board order). An unrecognised board layout, or a
- * board without task rows, keeps only the entry to the board original; a
- * project without a board file gets a hint instead. Progress files that no
- * board row links to close the view in the 未上面板的进度 group.
- */
-function taskProgressView(project, viewState = state) {
-  const board = project.taskBoard;
-  const progressFiles = project.progressFiles ?? [];
-  if (!board && !progressFiles.length) return '';
-  const header = '<div class="section-title"><div class="section-heading"><h2>' + esc(t('task.title')) + '</h2></div>' +
-    (board ? '<div class="section-actions">' + doc(t('task.boardOriginal'), project.id, board.path, 'button') + '</div>' : '') + '</div>';
-  const section = body => '<section class="section" aria-label="' + esc(t('task.title')) + '">' + header + body + '</section>';
-  const boarded = new Set((board?.rows ?? []).map(row => row.progressPath).filter(Boolean));
-  const unboarded = progressFiles.filter(file => !boarded.has(file.path));
-  const unboardedSection = unboarded.length
-    ? '<section class="section" aria-label="' + esc(t('task.unboardedTitle')) + '">' +
-      '<div class="section-title"><div class="section-heading"><h2>' + esc(t('task.unboardedTitle')) + '</h2><span class="badge">' + unboarded.length + '</span></div>' +
-      '<small>' + esc(t('task.unboardedCaption')) + '</small></div>' +
-      '<div class="panel">' + unboarded.map(file =>
-        infoRow(file.title, project.id, file.path, file.path + (file.updated ? ' · ' + t('common.updatedAt', { date: file.updated }) : ''), '◌')).join('') +
-      '</div></section>'
-    : '';
-  if (!board) {
-    const tasksDir = formatDirHint(project.resolvedDirs?.tasks);
-    const missingHint = tasksDir
-      ? t('task.noBoardDir', { dir: tasksDir })
-      : t('task.noBoardAuto');
-    return section(empty(missingHint)) + unboardedSection;
-  }
-  if (!board.recognized) {
-    return section(empty(t('task.unrecognized'))) + unboardedSection;
-  }
-  const rows = board.rows ?? [];
-  if (!rows.length) return section(empty(t('task.emptyRows'))) + unboardedSection;
-
-  const statusOf = row => taskStatusMeta(row.status).id;
-  const counts = new Map(TASK_STATUSES.map(({ id }) => [id, rows.filter(row => statusOf(row) === id).length]));
-  // A filter whose status no longer has rows, or that is no status at all, falls back to 全部.
-  const active = counts.get(viewState.taskFilter) > 0 ? viewState.taskFilter : 'all';
-  const chip = (id, label, count) =>
-    '<button type="button" class="chip" data-task-filter="' + id + '" aria-pressed="' + (active === id) + '">' +
-    esc(label) + ' <span class="chip-count">' + count + '</span></button>';
-  const chips = chip('all', t('common.all'), rows.length) + TASK_STATUSES
-    .filter(({ id }) => counts.get(id) > 0)
-    .map(({ id, label }) => chip(id, label, counts.get(id)))
-    .join('');
-  const shown = rows.flatMap((row, index) => (active === 'all' || statusOf(row) === active ? [{ row, index }] : []));
-  const expanded = viewState.taskNoteExpanded;
-  return section(
-    '<div class="filter-bar"><div class="filter-chips" role="group" aria-label="' + esc(t('task.filterAria')) + '">' + chips + '</div>' +
-    '<small class="filter-count">' + esc(t('task.showing', { shown: shown.length, total: rows.length })) + '</small></div>' +
-    '<div class="panel">' + shown.map(({ row, index }) => taskRow(row, index, expanded?.has(index) ?? false, project.id)).join('') + '</div>',
-  ) + unboardedSection;
-}
-
-/**
- * Show the expand toggle only under a status note that the two-line clamp cuts
- * off; a note that already shows all of its text has nothing to expand. Reads
- * every box before the first write, so the pass costs a single layout.
- */
-export function syncTaskNoteToggles(scope = main) {
-  const toggles = [...(scope?.querySelectorAll('.task-note.is-clamped') ?? [])]
-    .map(note => [note.closest('[data-task-status]')?.querySelector('[data-task-note-toggle]'), note.scrollHeight > note.clientHeight]);
-  for (const [toggle, cutOff] of toggles) toggle?.toggleAttribute('hidden', !cutOff);
-}
-
 // One glossary term card. The card itself is a focusable button opening the
 // source file in the dock; the term title is the same dock entry as a plain
 // button, so keyboard and pointer both reach the original.
@@ -1151,7 +947,7 @@ function knowledgeTicketRow(ticket, projectId) {
     ticket.path,
     t('dock.rawStatus', { status: raw }),
     '✦',
-    '<div class="actions">' + badges(label, tone) + '</div>',
+    '<div class="actions">' + badges(label, tone) + recordBadge(ticket) + '</div>',
     tone,
     'issue',
     'issue',
@@ -1361,25 +1157,75 @@ function specSectionChips(spec, projectId) {
     '</div>';
 }
 
+// One inline document row on the project home preview card: the spec/map badge,
+// a click-to-copy relative path, the dock's general document buttons (copy
+// relative/absolute path, open original, reveal folder) and a dock open entry —
+// so copying a spec or map path never requires opening the document first.
+function specDocItemMarkup(project, fileRecord, badgeLabel, openLabel, ctxKind = '') {
+  if (!project?.id || !fileRecord?.path) return '';
+  const relFile = docTooltip(project.id, fileRecord.path);
+  if (!relFile) return '';
+  const absFile = project.root ? joinAbsPath(project.root, relFile) : '';
+  const copyTip = t('common.copyRelativePathFor', { path: relFile });
+  return '<div class="spec-doc-item">' +
+    badges(badgeLabel) +
+    '<button type="button" class="spec-summary-path spec-doc-copy" data-copy="' + esc(relFile) + '" title="' + esc(copyTip) + '" aria-label="' + esc(copyTip) + '">' +
+    uiIcon('path-relative') + '<span>' + esc(relFile) + '</span></button>' +
+    '<span class="spec-doc-actions">' + docQuickActionsMarkup({ file: absFile, relFile }) +
+    doc(openLabel, project.id, relFile, 'button spec-doc-open', ctxKind) +
+    '</span></div>';
+}
+
+function mapSummaryText(feature) {
+  const goal = (feature?.mapSections ?? []).find(section => /^(目标|目的地|destination|goal)$/i.test(section.title));
+  return strip(goal?.body);
+}
+
 function specSummaryMarkup(feature, projectId = '', { overlayPrefs = {}, overlayLayers = [], project = null } = {}) {
   if (!feature) return '';
   const issues = feature.issues ?? [];
-  const pureMap = Boolean(feature.map) && !issues.length;
-  if (pureMap && !feature.spec) return '';
-  const created = feature.spec?.created;
+  const scopedProject = project ? { id: project.id || projectId, root: project.root || '' } : (projectId ? { id: projectId, root: '' } : null);
+  const docRows = scopedProject
+    ? specDocItemMarkup(scopedProject, feature.spec, t('spec.docBadge'), t('common.viewSpec'), 'spec') +
+      specDocItemMarkup(scopedProject, feature.map, t('spec.mapDocBadge'), t('project.viewMapOriginal'), 'map')
+    : '';
   const updated = Number.isFinite(feature.mtime) && feature.mtime > 0
     ? formatDate(feature.mtime)
     : '';
-  const specPath = docTooltip(projectId || 'project', feature.spec?.path);
-  return '<section class="spec-summary panel" aria-label="' + esc(t('spec.aria')) + '">' +
-    '<p class="spec-summary-desc">' + esc(feature.spec?.summary || t('spec.noSummary')) + '</p>' +
-    '<div class="spec-summary-dates"><span>' + esc(created ? t('spec.created', { date: created }) : t('spec.createdUnknown')) + '</span>' +
-    (updated ? '<span>' + esc(t('spec.updated', { date: updated })) + '</span>' : '') + '</div>' +
-    (specPath ? '<p class="spec-summary-path">' + uiIcon('path-relative') + '<span>' + esc(specPath) + '</span></p>' : '') +
+  if (feature.spec) {
+    const created = feature.spec.created;
+    const specSections = specSectionChips(feature.spec, projectId);
+    return '<section class="spec-summary panel" aria-label="' + esc(t('spec.aria')) + '">' +
+      (docRows ? '<div class="spec-doc-list">' + docRows + '</div>' : '') +
+      '<p class="spec-summary-desc">' + esc(feature.spec.summary || t('spec.noSummary')) + '</p>' +
+      '<div class="spec-summary-dates"><span>' + esc(created ? t('spec.created', { date: created }) : t('spec.createdUnknown')) + '</span>' +
+      (updated ? '<span>' + esc(t('spec.updated', { date: updated })) + '</span>' : '') + '</div>' +
+      (issues.length ? '<div class="spec-summary-progress">' + progressMarkup(issues) + '</div>' : '') +
+      overlayDiagnosticsMarkup(feature, { prefs: overlayPrefs, layers: overlayLayers, project }) +
+      specSections +
+      '</section>';
+  }
+  // Map-only (or pure exploration map) feature: still render the card so the map's
+  // path and general document buttons are one click away on the project home.
+  const goalSummary = mapSummaryText(feature);
+  return '<section class="spec-summary map-summary panel" aria-label="' + esc(t('project.tabMap')) + '">' +
+    (docRows ? '<div class="spec-doc-list">' + docRows + '</div>' : '') +
+    (goalSummary || feature.map
+      ? '<p class="spec-summary-desc">' + esc(goalSummary || t('spec.noSummary')) + '</p>' +
+        (updated ? '<div class="spec-summary-dates"><span>' + esc(t('spec.updated', { date: updated })) + '</span></div>' : '')
+      : '<p class="spec-summary-desc">' + esc(t('spec.noSummary')) + '</p><div class="spec-summary-dates"><span>' + esc(t('spec.createdUnknown')) + '</span></div>') +
     (issues.length ? '<div class="spec-summary-progress">' + progressMarkup(issues) + '</div>' : '') +
     overlayDiagnosticsMarkup(feature, { prefs: overlayPrefs, layers: overlayLayers, project }) +
-    specSectionChips(feature.spec, projectId) +
     '</section>';
+}
+
+function resolveProjectOverlayContext(project, viewState = state) {
+  const { enabledMap, order } = effectiveOverlayPrefs(project?.id, {
+    overlayPrefs: viewState.overlayPrefs ?? {},
+    projectOverlayPrefs: viewState.projectOverlayPrefs ?? {},
+  });
+  const layers = projectOverlayLayers(project, enabledMap, { order });
+  return { enabledMap, order, layers };
 }
 
 function projectPage(project, featureId, viewState = state) {
@@ -1401,9 +1247,6 @@ function projectPage(project, featureId, viewState = state) {
     state.issueQuery = '';
     if (prevProjectId !== project.id) {
       state.docTreeQuery = '';
-      // The task board belongs to the project: its filter and open notes do not carry over.
-      state.taskFilter = 'all';
-      state.taskNoteExpanded.clear();
       // The glossary belongs to the project as well: query, category and file start over.
       state.glossaryQuery = '';
       state.glossaryCategory = 'all';
@@ -1422,7 +1265,6 @@ function projectPage(project, featureId, viewState = state) {
       ['graph', t('project.tabGraph')],
     ] : []),
     ...(hasTriage ? [['triage', t('project.tabTriage')]] : []),
-    ...(project.taskBoard || project.progressFiles?.length ? [['progress', t('project.tabProgress')]] : []),
     ...(project.glossaryFiles?.length ? [['glossary', t('project.tabGlossary')]] : []),
     ...(project.knowledge ? [['knowledge', t('project.tabKnowledge')]] : []),
     ...(!project.error ? [['docs', t('project.tabDocs')]] : []),
@@ -1432,8 +1274,7 @@ function projectPage(project, featureId, viewState = state) {
   const mode = validModes.has(requestedMode) ? requestedMode : defaultMode;
   const activeFilter = ISSUE_FILTERS.some(([id]) => id === viewState.issueFilter) ? viewState.issueFilter : 'all';
   const queryValue = viewState.issueQuery || '';
-  const overlayPrefs = viewState.overlayPrefs ?? {};
-  const overlayLayers = projectOverlayLayers(project, overlayPrefs);
+  const { enabledMap: overlayPrefs, layers: overlayLayers } = resolveProjectOverlayContext(project, viewState);
   const overlayMenu = overlayMenuMarkup(overlayLayers, overlayPrefs, Boolean(viewState.overlayMenuOpen));
   const featurePath = docTooltip(project.id, feature?.spec?.path || feature?.map?.path || '');
   const selector = !feature ? '' : '<label><span>' + esc(t('project.selectFeature')) + unreadDot(projectUnread(project)) + '</span><select id="feature" data-project="' + esc(project.id) + '"' +
@@ -1465,8 +1306,6 @@ function projectPage(project, featureId, viewState = state) {
         '<h2 class="graph-title">' + esc(title) + '</h2>' + graphView(project, feature, groups.get(kind), kind, { overlayPrefs, overlayLayers }) : '').join('') || empty(t('project.emptyGraph')));
   } else if (mode === 'triage' && hasTriage) {
     contents = triageView(project);
-  } else if (mode === 'progress' && (project.taskBoard || project.progressFiles?.length)) {
-    contents = taskProgressView(project, viewState);
   } else if (mode === 'glossary' && project.glossaryFiles?.length) {
     contents = glossaryView(project, viewState);
   } else if (mode === 'knowledge' && project.knowledge) {
@@ -1474,9 +1313,13 @@ function projectPage(project, featureId, viewState = state) {
   } else {
     contents = docTreeMarkup(resolveProjectDocView(project, feature, viewState));
   }
-  return intro(project.name,project.root,(feature?.spec ? doc(t('common.viewSpec'),project.id,feature.spec.path,'button','spec') : '') +
+  const openFeatureButton = feature?.spec
+    ? doc(t('common.viewSpec'), project.id, feature.spec.path, 'button', 'spec')
+    : (feature?.map ? doc(t('project.viewMapOriginal'), project.id, feature.map.path, 'button', 'map') : '');
+  return intro(project.name, project.root, openFeatureButton +
     overlayMenu +
     configCheckEntry(project) +
+    '<button type="button" class="button" data-project-settings="' + esc(project.id) + '">' + esc(t('form.projectSettingsTitle')) + '</button>' +
     '<button class="button" data-manage="' + esc(project.id) + '">' + esc(t('common.manageRegistration')) + '</button>') + controls + specSummaryMarkup(feature, project.id, { overlayPrefs, overlayLayers, project }) + contents;
 }
 
@@ -2064,34 +1907,6 @@ function issueCardClickTarget(target, selectionText = '') {
   return docPath && projectId ? { projectId, docPath } : null;
 }
 
-/** Resolve a task board row click when it hits the row chrome rather than controls or a text selection. */
-function taskRowClickTarget(target, selectionText = '') {
-  if (!target?.closest || String(selectionText || '')) return null;
-  const row = target.closest('.task-row[data-task-open]');
-  if (!row) return null;
-  if (target.closest('button, a, input, select, textarea')) return null;
-  return row;
-}
-
-/** Open or close one status note and repaint the list. */
-function toggleTaskNote(index) {
-  if (state.taskNoteExpanded.has(index)) state.taskNoteExpanded.delete(index);
-  else state.taskNoteExpanded.add(index);
-  paint();
-}
-
-/** Activate a clickable task row: open its progress original in the dock, or toggle its status note. */
-function activateTaskRow(row) {
-  if (row.dataset.taskOpen === 'doc') {
-    selectDetail('doc', row.dataset.ctxProject, row.dataset.ctxDoc);
-    return;
-  }
-  const index = Number(row.dataset.taskRow);
-  if (!Number.isInteger(index)) return;
-  toggleTaskNote(index);
-  main?.querySelector('[data-task-row="' + index + '"]')?.focus({ preventScroll: true });
-}
-
 /** Select a graph ticket from its card, reusing the route-backed detail model. */
 function selectGraphCard(card) {
   const file = graphCardPath(card);
@@ -2108,7 +1923,7 @@ function selectGraphCard(card) {
 function syncListSelection(detail) {
   if (!hasDom) return;
   const [, projectId] = route();
-  for (const entry of main.querySelectorAll('.row[data-ctx-doc], .issue[data-ctx-doc], .decision[data-ctx-doc], .doc-tree-file[data-doc], .task-row[data-ctx-doc], .glossary-card[data-ctx-doc]')) {
+  for (const entry of main.querySelectorAll('.row[data-ctx-doc], .issue[data-ctx-doc], .decision[data-ctx-doc], .doc-tree-file[data-doc], .glossary-card[data-ctx-doc]')) {
     entry.classList.toggle('is-selected', matchesDetailSelection(detail, entry.dataset, projectId));
   }
   const skillId = detail?.type === 'skill' ? detail.path : '';
@@ -2488,6 +2303,183 @@ function applyIssueFilter(scope = main, viewState = state) {
       ? t('project.showingTickets', { visible, total: cards.length })
       : t('project.zeroTickets');
   }
+  if (hasDom && scope === main) scheduleOverlayMeasure();
+}
+
+const overlayLayoutCache = new WeakMap();
+let overlayMeasureRaf = 0;
+let overlayResizeObserver = null;
+
+function elementLogicalWidth(el, scale = 1) {
+  if (!el) return 0;
+  const rect = el.getBoundingClientRect?.();
+  if (rect && rect.width > 0 && scale > 0) return Math.ceil(rect.width / scale);
+  return Math.ceil(el.offsetWidth || 0);
+}
+
+function elementLogicalHeight(el, scale = 1) {
+  if (!el) return 0;
+  const rect = el.getBoundingClientRect?.();
+  if (rect && rect.height > 0 && scale > 0) return Math.ceil(rect.height / scale);
+  return Math.ceil(el.offsetHeight || 0);
+}
+
+function syncIssueOverlays(scope = main, { force = false } = {}) {
+  if (!hasDom || !scope?.querySelectorAll) return;
+  const containers = scope.querySelectorAll('[data-overlay-rows="true"]');
+  const locale = getLocale();
+  const dirtyGraphs = new Set();
+  for (const container of containers) {
+    const availOuter = container.clientWidth;
+    if (!(availOuter > 0)) continue;
+    const stage = container.closest?.('.graph-stage');
+    const scale = stage?.dataset.graphKey ? (getGraphZoom(stage.dataset.graphKey) || 1) : 1;
+    const containerStyle = getComputedStyle(container);
+    const defaultMaxRows = container.dataset.overlayVariant === 'graph' ? OVERLAY_GRAPH_MAX_ROWS : OVERLAY_CARD_MAX_ROWS;
+    const maxRows = Math.max(1, parseInt(containerStyle.getPropertyValue('--overlay-max-rows'), 10) || defaultMaxRows);
+    const rawMaxHeight = parseFloat(containerStyle.getPropertyValue('--overlay-max-height'));
+    const maxHeight = Number.isFinite(rawMaxHeight) && rawMaxHeight > 0 ? rawMaxHeight : Infinity;
+    const cacheKey = `${availOuter}|${maxRows}|${maxHeight}|${locale}|${scale}`;
+    if (!force && overlayLayoutCache.get(container) === cacheKey) continue;
+
+    const rows = [...container.querySelectorAll('.issue-overlay-row')];
+    if (!rows.length) continue;
+
+    const layersMoreBtn = container.querySelector('.issue-overlay-layers-more');
+    for (const row of rows) {
+      row.hidden = false;
+      for (const item of row.querySelectorAll('.issue-overlay-item')) {
+        item.hidden = false;
+        item.classList.remove('is-truncated');
+      }
+      const moreBtn = row.querySelector('.issue-overlay-more');
+      if (moreBtn) {
+        moreBtn.hidden = true;
+        moreBtn.textContent = '';
+      }
+    }
+    if (layersMoreBtn) {
+      layersMoreBtn.hidden = true;
+      layersMoreBtn.textContent = '';
+    }
+
+    // 1. Measure each row horizontally while reserving exact space for `+N items`.
+    for (const row of rows) {
+      const rowStyle = getComputedStyle(row);
+      const padX = (parseFloat(rowStyle.paddingLeft) || 0) + (parseFloat(rowStyle.paddingRight) || 0);
+      const availWidth = Math.max(0, Math.floor(row.clientWidth - padX));
+      if (!(availWidth > 0)) continue;
+      const colGap = parseFloat(rowStyle.columnGap || rowStyle.gap) || 4;
+      const labelEl = row.querySelector('.issue-overlay-row-label');
+      const labelWidth = labelEl && getComputedStyle(labelEl).display !== 'none'
+        ? elementLogicalWidth(labelEl, scale)
+        : 0;
+      const items = [...row.querySelectorAll('.issue-overlay-item')];
+      const itemWidths = items.map(item => elementLogicalWidth(item, scale));
+      const moreBtn = row.querySelector('.issue-overlay-more');
+      const moreWidthCache = new Map();
+      const moreWidthFor = remaining => {
+        if (!moreBtn) return 0;
+        const text = formatOverlayMoreItems(remaining);
+        if (moreWidthCache.has(text)) return moreWidthCache.get(text);
+        moreBtn.textContent = text;
+        moreBtn.hidden = false;
+        const width = elementLogicalWidth(moreBtn, scale);
+        moreBtn.hidden = true;
+        moreWidthCache.set(text, width);
+        return width;
+      };
+      const fit = computeHorizontalFit({ itemWidths, labelWidth, availWidth, gap: colGap, moreWidthFor });
+      for (let i = fit.visibleCount; i < items.length; i += 1) {
+        items[i].hidden = true;
+      }
+      if (fit.truncateFirst && items[0]) {
+        items[0].classList.add('is-truncated');
+      }
+      if (fit.overflowCount > 0 && moreBtn) {
+        const hiddenLabels = items.slice(fit.visibleCount).map(item => item.dataset.overlayItemLabel || item.textContent || '').filter(Boolean);
+        const aria = t('overlays.moreItemsAria', { count: fit.overflowCount, items: hiddenLabels.join(' · ') });
+        moreBtn.textContent = formatOverlayMoreItems(fit.overflowCount);
+        moreBtn.title = aria;
+        moreBtn.setAttribute('aria-label', aria);
+        moreBtn.hidden = false;
+      } else if (moreBtn) {
+        moreBtn.hidden = true;
+        moreBtn.textContent = '';
+        moreBtn.removeAttribute('title');
+        moreBtn.removeAttribute('aria-label');
+      }
+      row.dataset.overlayVisibleCount = String(fit.visibleCount);
+      row.dataset.overlayOverflowCount = String(fit.overflowCount);
+    }
+
+    // 2. Bound non-empty rows vertically and distinguish folded layer count.
+    const rowGap = parseFloat(containerStyle.rowGap || containerStyle.gap) || 4;
+    const rowHeights = rows.map(row => elementLogicalHeight(row, scale));
+    let moreHeight = 0;
+    if (layersMoreBtn && rows.length > 1) {
+      layersMoreBtn.textContent = formatOverlayMoreLayers(rows.length - 1);
+      layersMoreBtn.hidden = false;
+      moreHeight = elementLogicalHeight(layersMoreBtn, scale);
+      layersMoreBtn.hidden = true;
+    }
+    const vis = computeRowVisibility({ rowHeights, gap: rowGap, moreHeight, maxRows, maxHeight });
+    for (let i = vis.visibleRows; i < rows.length; i += 1) {
+      rows[i].hidden = true;
+    }
+    if (vis.overflowLayers > 0 && layersMoreBtn) {
+      const hiddenLayerNames = rows.slice(vis.visibleRows).map(row => row.dataset.overlayRowLabel || row.dataset.overlayRow || '').filter(Boolean);
+      const aria = t('overlays.moreLayersAria', { count: vis.overflowLayers, items: hiddenLayerNames.join(' · ') });
+      layersMoreBtn.textContent = formatOverlayMoreLayers(vis.overflowLayers);
+      layersMoreBtn.title = aria;
+      layersMoreBtn.setAttribute('aria-label', aria);
+      layersMoreBtn.hidden = false;
+    } else if (layersMoreBtn) {
+      layersMoreBtn.hidden = true;
+      layersMoreBtn.textContent = '';
+      layersMoreBtn.removeAttribute('title');
+      layersMoreBtn.removeAttribute('aria-label');
+    }
+    const prevVisibleRows = container.dataset.overlayVisibleRows;
+    container.dataset.overlayVisibleRows = String(vis.visibleRows);
+    container.dataset.overlayOverflowLayers = String(vis.overflowLayers);
+    overlayLayoutCache.set(container, cacheKey);
+    if (prevVisibleRows !== undefined && prevVisibleRows !== String(vis.visibleRows)) {
+      const graphEl = container.closest?.('.graph');
+      if (graphEl) dirtyGraphs.add(graphEl);
+    }
+  }
+  for (const graphEl of dirtyGraphs) {
+    drawGraph(graphEl);
+  }
+}
+
+function scheduleOverlayMeasure({ force = false } = {}) {
+  if (!hasDom) return;
+  if (force) {
+    if (overlayMeasureRaf) cancelAnimationFrame(overlayMeasureRaf);
+    overlayMeasureRaf = 0;
+    syncIssueOverlays(main, { force: true });
+    return;
+  }
+  if (overlayMeasureRaf) return;
+  overlayMeasureRaf = requestAnimationFrame(() => {
+    overlayMeasureRaf = 0;
+    syncIssueOverlays(main);
+  });
+}
+
+function reconnectOverlayObserver() {
+  if (!hasDom || typeof ResizeObserver !== 'function') return;
+  if (!overlayResizeObserver) {
+    overlayResizeObserver = new ResizeObserver(() => scheduleOverlayMeasure());
+  }
+  overlayResizeObserver.disconnect();
+  const dockEl = $('#dock');
+  if (dockEl) overlayResizeObserver.observe(dockEl);
+  for (const el of main.querySelectorAll('.issue-grid, .graph-scroll')) {
+    overlayResizeObserver.observe(el);
+  }
 }
 
 let lastRenderedViewKey = '';
@@ -2787,7 +2779,6 @@ function paint() {
   } else main.innerHTML = overview();
   lastRenderedViewKey = mainViewKey(parsedRoute, state);
   if (view === 'project' && state.mode === 'tickets') applyIssueFilter();
-  if (view === 'project' && state.mode === 'progress') syncTaskNoteToggles();
   if (view === 'project') placeTabScroll(tabsBefore, pageOfViewKey(lastRenderedViewKey));
   renderDock();
   // Hash changes rebuild the page; keep an active fullscreen graph (and its
@@ -2810,25 +2801,26 @@ function paint() {
       }
     }
   }
+  if (hasDom) {
+    syncIssueOverlays(main, { force: true });
+    reconnectOverlayObserver();
+  }
   draw();
 }
 
 /**
  * Whether a dock acceptance interaction is in progress: the inline confirm bar
  * is open, focus sits in one of its reason inputs or the acceptance editor
- * controls, the acceptance editor holds unsaved edits, or the work-note input
- * of the in-progress bar holds an unsaved edit. The silent refresher waits
- * while this is true so a background repaint never wipes what the reader is
- * typing. `doc` is injectable so Node tests can drive it without a real DOM.
+ * controls, or the acceptance editor holds unsaved edits. The silent refresher
+ * waits while this is true so a background repaint never wipes what the reader
+ * is typing. `doc` is injectable so Node tests can drive it without a real DOM.
  */
 export function dockAcceptanceEditing(doc = hasDom ? document : null) {
   if (!doc?.querySelector) return false;
   if (doc.querySelector('#dock .dock-action-confirm:not([hidden])')) return true;
   const active = doc.activeElement;
   if (active?.closest?.('#dock') && active.matches?.('[data-human-acceptance-toggle],[data-human-acceptance-note],[data-action-note]')) return true;
-  if (doc.querySelector('#dock .dock-acceptance-editor[data-dirty="true"]')) return true;
-  const workNote = doc.querySelector('#dock [data-work-note]');
-  return Boolean(workNote && workNote.value !== (workNote.dataset?.savedNote ?? ''));
+  return Boolean(doc.querySelector('#dock .dock-acceptance-editor[data-dirty="true"]'));
 }
 
 function createSilentRefresher({
@@ -3185,12 +3177,24 @@ async function load() {
 // open. Its ticket record (including the revision used for writeback) stays
 // bound to the current editor until the ordinary refresh can safely run.
 let overlayRefreshing = false;
-async function reopenOverlayLayer(layerId) {
+async function reopenOverlayLayer(layerId, projectId = '') {
   refresher.invalidate();
   const result = await api('/api/deck');
   handoffUnread.scan(result.handoffs ?? []);
-  state.overlayPrefs = { ...state.overlayPrefs, [layerId]: true };
-  writeOverlayPrefs(localStorage, state.overlayPrefs);
+  if (projectId) {
+    const prev = state.projectOverlayPrefs[projectId] ?? { enabled: {}, order: [] };
+    state.projectOverlayPrefs = {
+      ...state.projectOverlayPrefs,
+      [projectId]: {
+        enabled: { ...prev.enabled, [layerId]: true },
+        order: prev.order ?? [],
+      },
+    };
+    writeProjectOverlayPrefs(localStorage, state.projectOverlayPrefs);
+  } else {
+    state.overlayPrefs = { ...state.overlayPrefs, [layerId]: true };
+    writeOverlayPrefs(localStorage, state.overlayPrefs);
+  }
   if (!dockAcceptanceEditing()) {
     refresher.record(result);
     applyDeckQuietly(result);
@@ -3199,22 +3203,7 @@ async function reopenOverlayLayer(layerId) {
   mergeOverlayDisplay(result, true);
 }
 
-function syncWorkStateEditorControls(form) {
-  if (!form) return;
-  const rows = [...form.querySelectorAll('[data-work-state-row]')];
-  const addBtn = form.querySelector('[data-work-state-add]');
-  if (addBtn) addBtn.disabled = rows.length >= OVERLAY_MAX_WORK_STATES;
-  for (const row of rows) {
-    const removeBtn = row.querySelector('[data-work-state-remove]');
-    if (removeBtn) removeBtn.disabled = rows.length <= 1;
-  }
-}
-
 function mergeOverlayDisplay(result, repaint = false) {
-  if (Array.isArray(result?.workStates) && JSON.stringify(state.workStates) !== JSON.stringify(result.workStates)) {
-    state.workStates = result.workStates;
-    repaint = true;
-  }
   for (const project of state.projects) {
     const fresh = result.projects.find(item => item.id === project.id);
     if (!fresh) continue;
@@ -3264,6 +3253,23 @@ function renderUpdateTrigger() {
 function paintUpdateDialog() {
   const dialog = $('#editor');
   if (!dialog || !dialog.open || dialog.dataset.dialogKind !== 'update') return;
+  const st = state.update;
+  if (st?.status === 'downloading' && st.progress) {
+    const bar = dialog.querySelector('progress.update-progress');
+    const meta = dialog.querySelector('.update-progress-meta');
+    if (bar && meta) {
+      const pct = Number.isFinite(st.progress.percent) ? Math.max(0, Math.min(100, Math.round(st.progress.percent))) : null;
+      if (pct === null) bar.removeAttribute('value');
+      else bar.value = pct;
+      const metaParts = [];
+      if (st.progress.totalBytes) metaParts.push(`${formatBytes(st.progress.receivedBytes)} / ${formatBytes(st.progress.totalBytes)}`);
+      else if (st.progress.receivedBytes) metaParts.push(formatBytes(st.progress.receivedBytes));
+      if (pct !== null) metaParts.push(`${pct}%`);
+      if (st.progress.bytesPerSecond > 0) metaParts.push(`${formatBytes(st.progress.bytesPerSecond)}/s`);
+      meta.textContent = metaParts.join(' · ');
+      return;
+    }
+  }
   dialog.innerHTML = renderUpdateDialogMarkup({
     updateState: state.update,
     version: state.version,
@@ -3361,8 +3367,8 @@ async function openUpdateDialog({ autoCheck = false } = {}) {
   });
   if (!dialog.open) dialog.showModal();
   const status = state.update?.status || 'idle';
-  if (autoCheck || status === 'idle' || status === 'error') {
-    await triggerUpdateCheck();
+  if (autoCheck || status === 'idle' || status === 'up-to-date' || status === 'error') {
+    void triggerUpdateCheck();
   }
 }
 
@@ -3603,7 +3609,7 @@ function openSkillRootForm() {
     '<form id="skill-root-form">' +
     '<label>' + esc(t('skills.folderPathLabel')) + '<input name="skillRoot" required placeholder="' + esc(state.skillRoot || 'C:/Users/you/.agents/skills') + '" value="' + esc(current) + '"></label>' +
     '<p class="form-error" role="alert"></p>' +
-    '<div class="form-actions"><button class="button primary" type="submit">' + esc(t('skills.saveFolder')) + '</button></div>' +
+    '<div class="form-actions"><button type="button" class="button" data-dismiss="editor">' + esc(t('common.cancel')) + '</button><button class="button primary" type="submit">' + esc(t('skills.saveFolder')) + '</button></div>' +
     '</form>';
   dialog.showModal();
 }
@@ -3648,9 +3654,6 @@ function jump(anchor,root) {
 
 let dockToken = 0;
 let renderedDockKey = '';
-// The ticket whose work-note input the context menu's "edit work note" wants
-// focused; the load that renders that very ticket consumes the request.
-let dockWorkNoteFocus = null;
 let lastGraphDockWidth = -1;
 const dockWide = () => matchMedia(DOCK_WIDE_QUERY).matches;
 const graphDockContext = () => {
@@ -3736,6 +3739,73 @@ function applyDockWidth(dockEl) {
   return effectiveWidth;
 }
 
+function syncDockOverlaySlot(slot, { projectId, issue, enabledMap, layers }) {
+  if (!slot) return;
+  const markup = dockInteractiveOverlaysMarkup({
+    projectId,
+    issue,
+    overlayPrefs: enabledMap,
+    overlayLayers: layers,
+    canWriteOverlay: Boolean(desktop?.setOverlayMark),
+  }) + dockOverlaySectionsMarkup({
+    issue,
+    overlayPrefs: enabledMap,
+    overlayLayers: layers,
+  });
+  if (slot.innerHTML === markup) return;
+
+  const dirtyNotes = new Map();
+  for (const input of slot.querySelectorAll('[data-overlay-note]')) {
+    if (input.dataset.overlayNoteDirty !== 'true') continue;
+    const sec = input.closest('[data-overlay-interactive-layer]');
+    dirtyNotes.set(input.dataset.overlayNote, {
+      value: input.value,
+      recordVersion: sec?.dataset.overlayRecordVersion ?? '',
+    });
+  }
+
+  let focusInfo = null;
+  const active = hasDom ? document.activeElement : null;
+  if (active && slot.contains(active)) {
+    if (active.dataset.overlayNote) {
+      focusInfo = {
+        selector: '[data-overlay-note="' + CSS.escape(active.dataset.overlayNote) + '"]',
+        selStart: active.selectionStart,
+        selEnd: active.selectionEnd,
+      };
+    } else if (active.dataset.overlayOption && active.dataset.overlayLayer) {
+      focusInfo = {
+        selector: '[data-overlay-option="' + CSS.escape(active.dataset.overlayOption) + '"][data-overlay-layer="' + CSS.escape(active.dataset.overlayLayer) + '"]',
+      };
+    } else if (active.dataset.overlayClear) {
+      focusInfo = { selector: '[data-overlay-clear="' + CSS.escape(active.dataset.overlayClear) + '"]' };
+    } else if (active.dataset.overlaySaveNote) {
+      focusInfo = { selector: '[data-overlay-save-note="' + CSS.escape(active.dataset.overlaySaveNote) + '"]' };
+    }
+  }
+
+  slot.innerHTML = markup;
+
+  for (const [layerId, draft] of dirtyNotes) {
+    const input = slot.querySelector('[data-overlay-note="' + CSS.escape(layerId) + '"]');
+    if (!input || input.disabled) continue;
+    const sec = input.closest('[data-overlay-interactive-layer]');
+    if ((sec?.dataset.overlayRecordVersion ?? '') === draft.recordVersion) {
+      input.value = draft.value;
+      input.dataset.overlayNoteDirty = 'true';
+    }
+  }
+  if (focusInfo?.selector) {
+    const nextEl = slot.querySelector(focusInfo.selector);
+    if (nextEl && !nextEl.disabled) {
+      nextEl.focus({ preventScroll: true });
+      if (typeof focusInfo.selStart === 'number' && typeof nextEl.setSelectionRange === 'function') {
+        try { nextEl.setSelectionRange(focusInfo.selStart, focusInfo.selEnd ?? focusInfo.selStart); } catch { /* ignore */ }
+      }
+    }
+  }
+}
+
 function renderDock() {
   const dockEl = $('#dock');
   if (!dockEl) return;
@@ -3767,26 +3837,10 @@ function renderDock() {
     if (currentDockKey() === renderedDockKey && dockEl.querySelector('.dock-body')) {
       const project = state.projects.find(item => item.id === id);
       const found = findDockRecord(project, detail);
-      const layers = projectOverlayLayers(project, state.overlayPrefs);
-      const showInProgress = isOverlayLayerEnabled('in-progress', state.overlayPrefs, layers);
+      const { enabledMap, layers } = resolveProjectOverlayContext(project, state);
       const slot = dockEl.querySelector('.dock-overlay-sections-slot');
-      if (slot) {
-        const markup = dockOverlaySectionsMarkup({ issue: found?.record, overlayPrefs: state.overlayPrefs, overlayLayers: layers });
-        if (slot.innerHTML !== markup) slot.innerHTML = markup;
-      }
-      // The interactive overlay bar follows the ticket's work state and layer
-      // toggle the same way, so a mark, a saved note or a layer toggle shows
-      // at once; focus returns to the note input when the reader was in it.
-      const workSlot = detail.type === 'issue' ? dockEl.querySelector('.dock-work-slot') : null;
-      if (workSlot) {
-        const signature = showInProgress ? workStateSignature(found?.record) + '|' + JSON.stringify(state.workStates ?? []) : '';
-        if (workSlot.dataset.workState !== signature) {
-          const wasInNote = workSlot.contains(document.activeElement);
-          workSlot.innerHTML = dockInteractiveMarkup({ projectId: id, issue: found?.record, overlayPrefs: state.overlayPrefs, overlayLayers: layers, workStates: state.workStates, showQuickMark: true });
-          workSlot.dataset.workState = signature;
-          const input = workSlot.querySelector('[data-work-note]');
-          if (wasInNote && input) focusWorkNoteInput(input);
-        }
+      if (slot && detail.type === 'issue' && found?.record) {
+        syncDockOverlaySlot(slot, { projectId: id, issue: found.record, enabledMap, layers });
       }
       return;
     }
@@ -3863,9 +3917,6 @@ async function loadRecordIntoDock(projectId, detail) {
   if (!dockEl) return;
   const token = ++dockToken;
   renderedDockKey = currentDockKey();
-  // A re-render while the reader sits in the work-note input gives focus back
-  // to it once the new input exists.
-  const keepWorkNoteFocus = detail.type === 'issue' && hasDom && Boolean(document.activeElement?.matches?.('#dock [data-work-note]'));
   const project = state.projects.find(item => item.id === projectId);
   const found = findDockRecord(project, detail);
   if (!project || !found) {
@@ -3890,8 +3941,8 @@ async function loadRecordIntoDock(projectId, detail) {
         id: blockerId,
         record: (found.feature?.issues ?? []).find(item => item.id === blockerId) ?? null,
       }));
-      const layers = projectOverlayLayers(project, state.overlayPrefs);
-      body = issueDetailMarkup({ projectId, issue: record, blockerRecords, siblings: found.feature?.issues ?? [], statuses, html: result.html, canAccept: Boolean(desktop?.acceptTicket), overlayPrefs: state.overlayPrefs, overlayLayers: layers, workStates: state.workStates, showQuickMark: true });
+      const { enabledMap, layers } = resolveProjectOverlayContext(project, state);
+      body = issueDetailMarkup({ projectId, issue: record, blockerRecords, siblings: found.feature?.issues ?? [], statuses, html: result.html, canAccept: Boolean(desktop?.acceptTicket), canWriteOverlay: Boolean(desktop?.setOverlayMark), overlayPrefs: enabledMap, overlayLayers: layers });
     } else if (detail.type === 'bug') {
       body = bugDetailMarkup({ bug: record, html: result.html });
     } else {
@@ -3911,14 +3962,6 @@ async function loadRecordIntoDock(projectId, detail) {
       ticketUnread.acknowledge(projectId, detail.path);
       paint();
     }
-    // Focus asked for by the context menu's "edit work note" for this very
-    // ticket, or kept across a re-render while the reader sat in the note input.
-    if (detail.type === 'issue') {
-      const wanted = dockWorkNoteFocus?.projectId === projectId && dockWorkNoteFocus?.path === detail.path;
-      const input = wanted || keepWorkNoteFocus ? dockEl.querySelector('[data-work-note]') : null;
-      if (input) focusWorkNoteInput(input);
-      if (wanted) dockWorkNoteFocus = null;
-    }
     const bodyEl = dockEl.querySelector('.dock-body');
     if (bodyEl && state.dockAnchor) {
       jump(state.dockAnchor, bodyEl);
@@ -3930,36 +3973,6 @@ async function loadRecordIntoDock(projectId, detail) {
       dockHeaderMarkup({ typeLabel: badge.label, tone: badge.tone, title }) +
       '<div class="dock-body">' + empty(error.message) + '</div>';
   }
-}
-
-// Focus the work-note input with the caret at the end of the stored note.
-function focusWorkNoteInput(input) {
-  input.focus({ preventScroll: true });
-  try { input.setSelectionRange(input.value.length, input.value.length); } catch {}
-}
-
-// Open a ticket in the dock with the work-note input focused. A ticket that
-// is already showing is focused in place; otherwise the load that renders it
-// picks the request up (see `dockWorkNoteFocus`). A collapsed panel cannot
-// show the editor, so the request also expands it.
-function focusDockWorkNote(projectId, ticketPath) {
-  if (state.dock.collapsed) {
-    state.dock.collapsed = false;
-    writeDockPrefs(localStorage, { collapsed: false });
-  }
-  if (state.dockGraphCollapsed) {
-    state.dockGraphCollapsed = false;
-    writeGraphCollapsed(localStorage, false);
-  }
-  const [, id, , detail] = route();
-  const input = detail?.type === 'issue' && detail.path === ticketPath && id === projectId ? $('#dock [data-work-note]') : null;
-  if (input) {
-    dockWorkNoteFocus = null;
-    focusWorkNoteInput(input);
-    return;
-  }
-  dockWorkNoteFocus = { projectId, path: ticketPath };
-  selectDetail('issue', projectId, ticketPath);
 }
 
 function renderSkillIntoDock(detail) {
@@ -4044,59 +4057,78 @@ function isRegistrationForm(target) {
   return Boolean(target) && typeof target.getAttribute === 'function' && target.getAttribute('id') === 'registration';
 }
 
-const PROJECT_DIR_PICK_FIELDS = new Set(['dirInbox', 'dirBugs', 'dirTasks']);
-
-function hasCustomProjectDirs(dirs) {
-  if (!dirs || typeof dirs !== 'object') return false;
-  return Boolean(
-    (typeof dirs.inbox === 'string' && dirs.inbox.trim()) ||
-    (typeof dirs.bugs === 'string' && dirs.bugs.trim()) ||
-    (typeof dirs.tasks === 'string' && dirs.tasks.trim()) ||
-    (Array.isArray(dirs.knowledge) && dirs.knowledge.some(item => String(item ?? '').trim())),
-  );
-}
-
-function registrationFormMarkup(kind, project, { isDesktop = false } = {}) {
+// Forms styled by the shared `.dialog-form` rules; project registration keeps
+// id="registration" because isRegistrationForm and saved selectors rely on it.
+function registrationFormMarkup(kind, project, { isDesktop = false, defaultScanDirs = [] } = {}) {
   const browse = field => isDesktop ? '<button type="button" class="button browse" data-pick="' + field + '">' + esc(t('common.browse')) + '</button>' : '';
-  const dirs = project?.dirs ?? {};
-  const openDirs = Boolean(project) && hasCustomProjectDirs(dirs);
-  const advancedDirs = '<details class="advanced-dirs"' + (openDirs ? ' open' : '') + '>' +
-    '<summary>' + esc(t('form.advancedDirs')) + '</summary>' +
-    '<div class="advanced-dirs-body">' +
-    '<p class="hint">' + esc(t('form.advancedHint')) + '</p>' +
-    '<label>' + esc(t('form.inboxDir')) + '<span class="field-row"><input name="dirInbox" placeholder="' + esc(t('form.dirPlaceholderInbox')) + '" value="' + esc(dirs.inbox) + '">' + browse('dirInbox') + '</span></label>' +
-    '<label>' + esc(t('form.bugsDir')) + '<span class="field-row"><input name="dirBugs" placeholder="' + esc(t('form.dirPlaceholderBugs')) + '" value="' + esc(dirs.bugs) + '">' + browse('dirBugs') + '</span></label>' +
-    '<label>' + esc(t('form.tasksDir')) + '<span class="field-row"><input name="dirTasks" placeholder="' + esc(t('form.dirPlaceholderTasks')) + '" value="' + esc(dirs.tasks) + '">' + browse('dirTasks') + '</span></label>' +
-    '<label>' + esc(t('form.knowledgeDirs')) + '<textarea name="dirKnowledge" rows="2" placeholder="' + esc(t('form.dirPlaceholderKnowledge')) + '">' + esc((dirs.knowledge ?? []).join('\n')) + '</textarea></label>' +
-    '</div></details>';
-  const fields = kind === 'project' ?
-    '<label>' + esc(t('form.projectName')) + '<input name="name" placeholder="' + esc(t('form.projectNamePlaceholder')) + '" value="' + esc(project?.name) +
-    '"></label><label>' + esc(t('form.projectRoot')) + '<span class="field-row"><input name="root" required placeholder="C:/Projects/my-project" value="' + esc(project?.root) + '"' + (project ? ' readonly' : '') +
-    '>' + (project ? '' : browse('root')) + '</span></label><label>' + esc(t('form.trackerRoots')) + '<textarea name="trackerRoots" rows="2" placeholder="' + esc(t('form.trackerRootsPlaceholder')) + '">' +
-    esc((project?.trackerRoots ?? []).join('\n')) + '</textarea></label><label>' + esc(t('form.extraDocs')) + '<textarea name="documents" rows="3" placeholder="' + esc(t('form.extraDocsPlaceholder')) + '">' +
-    esc((project?.documents ?? []).join('\n')) + '</textarea></label><label>' + esc(t('form.allowedLinks')) + '<textarea name="allowedLinks" rows="2" placeholder="' + esc(t('form.allowedLinksPlaceholder')) + '">' +
-    esc(allowedLinksList(project).join('\n')) + '</textarea></label><p class="hint">' + esc(t('form.allowedLinksHint')) + '</p>' + advancedDirs :
-    '<label>' + esc(t('handoff.pathLabel')) + '<span class="field-row"><input name="file" placeholder="C:/.../handoff.md" required>' + browse('file') + '</span></label>';
-  return '<form id="registration" data-endpoint="' + (kind === 'project' ? 'projects' : 'handoffs') + '">' +
+  const cancelButton = '<button type="button" class="button" data-dismiss="editor">' + esc(t('common.cancel')) + '</button>';
+
+  // Project settings are deliberately separate from registration binding:
+  // tracker roots, extra Markdown documents and directory-link grants live here.
+  if (kind === 'project-settings' && project) {
+    return '<form id="registration" class="dialog-form" data-endpoint="projects" data-form-mode="settings">' +
+      '<input type="hidden" name="mode" value="edit">' +
+      (project.id ? '<input type="hidden" name="id" value="' + esc(project.id) + '">' : '') +
+      '<input type="hidden" name="root" value="' + esc(project.root) + '">' +
+      '<input type="hidden" name="name" value="' + esc(project.name ?? '') + '">' +
+      '<label>' + esc(t('form.trackerRoots')) + '<textarea name="trackerRoots" rows="3" placeholder="' + esc(t('form.trackerRootsPlaceholder')) + '">' + esc((project.trackerRoots ?? []).join('\n')) + '</textarea></label>' +
+      '<label>' + esc(t('form.extraDocs')) + '<textarea name="documents" rows="3" placeholder="' + esc(t('form.extraDocsPlaceholder')) + '">' + esc((project.documents ?? []).join('\n')) + '</textarea></label>' +
+      '<label>' + esc(t('form.allowedLinks')) + '<textarea name="allowedLinks" rows="2" placeholder="' + esc(t('form.allowedLinksPlaceholder')) + '">' + esc(allowedLinksList(project).join('\n')) + '</textarea></label>' +
+      '<p class="hint">' + esc(t('form.allowedLinksHint')) + '</p>' +
+      '<p class="form-error" role="alert"></p><div class="form-actions">' +
+      cancelButton +
+      '<button class="button primary" type="submit">' + esc(t('form.saveSettings')) + '</button></div></form>';
+  }
+
+  let fields;
+  if (kind === 'project') {
+    if (project) {
+      // Registration edit only touches binding fields; omitted settings keys are
+      // preserved by upsertProject (`input.<key> === undefined`).
+      fields = '<label>' + esc(t('form.projectName')) + '<input name="name" placeholder="' + esc(t('form.projectNamePlaceholder')) + '" value="' + esc(project.name) + '"></label>' +
+        '<label>' + esc(t('form.projectRoot')) + '<input name="root" readonly value="' + esc(project.root) + '"></label>';
+    } else {
+      const defaults = Array.isArray(defaultScanDirs) ? defaultScanDirs.filter(item => String(item ?? '').trim()) : [];
+      fields = '<label>' + esc(t('form.projectName')) + '<input name="name" placeholder="' + esc(t('form.projectNamePlaceholder')) + '"></label>' +
+        '<label>' + esc(t('form.projectRoot')) + '<span class="field-row"><input name="root" required placeholder="C:/Projects/my-project">' + browse('root') + '</span></label>' +
+        '<label>' + esc(t('form.trackerRoots')) + '<textarea name="trackerRoots" rows="3" placeholder="' + esc(t('form.trackerRootsPlaceholder')) + '">' + esc(defaults.join('\n')) + '</textarea></label>' +
+        (defaults.length ? '<p class="hint">' + esc(t('form.trackerRootsDefaultHint')) + '</p>' : '');
+    }
+  } else {
+    fields = '<label>' + esc(t('handoff.pathLabel')) + '<span class="field-row"><input name="file" placeholder="C:/.../handoff.md" required>' + browse('file') + '</span></label>';
+  }
+  return '<form id="registration" class="dialog-form" data-endpoint="' + (kind === 'project' ? 'projects' : 'handoffs') + '">' +
     (project ? '<input type="hidden" name="mode" value="edit">' + (project.id ? '<input type="hidden" name="id" value="' + esc(project.id) + '">' : '') : '') +
     fields + '<p class="form-error" role="alert"></p><div class="form-actions">' +
     (project ? '<button class="link" type="button" data-remove="project" data-id="' + esc(project.id) + '">' + esc(t('common.removeRegistration')) + '</button>' : '') +
+    cancelButton +
     '<button class="button primary" type="submit">' + esc(t('form.saveRegistration')) + '</button></div></form>';
+}
+
+function globalSettingsFormMarkup(defaultScanDirs = []) {
+  const list = Array.isArray(defaultScanDirs) ? defaultScanDirs : [];
+  return dialogTitle(t('globalSettings.title'), 'editor') +
+    '<form id="global-settings-form" class="dialog-form" data-global-settings-form="true">' +
+    '<label>' + esc(t('globalSettings.defaultScanDirs')) +
+    '<textarea name="defaultScanDirs" rows="4" placeholder="' + esc(t('globalSettings.defaultScanDirsPlaceholder')) + '">' + esc(list.join('\n')) + '</textarea></label>' +
+    '<p class="hint">' + esc(t('globalSettings.defaultScanDirsHint')) + '</p>' +
+    '<p class="form-error" role="alert"></p>' +
+    '<div class="form-actions">' +
+    '<button type="button" class="button" data-dismiss="editor">' + esc(t('common.cancel')) + '</button>' +
+    '<button type="submit" class="button primary">' + esc(t('globalSettings.save')) + '</button>' +
+    '</div></form>';
+}
+
+function openGlobalSettingsForm() {
+  const dialog = $('#editor');
+  if (!dialog) return;
+  dialog.innerHTML = globalSettingsFormMarkup(state.defaultScanDirs);
+  dialog.showModal();
 }
 
 function buildRegistrationPayload(endpoint, entries) {
   const data = entries && typeof entries === 'object' ? entries : {};
-  if (endpoint !== 'projects') return { ...data };
-  const { dirInbox, dirBugs, dirTasks, dirKnowledge, ...rest } = data;
-  return {
-    ...rest,
-    dirs: {
-      inbox: dirInbox ?? '',
-      bugs: dirBugs ?? '',
-      tasks: dirTasks ?? '',
-      knowledge: dirKnowledge ?? '',
-    },
-  };
+  return { ...data };
 }
 
 /**
@@ -4153,14 +4185,13 @@ function mergeAllowedLinks(project, mount) {
 /**
  * Edit payload for one-click authorization of a directory link: every original
  * registration field is carried over (`documents`/`trackerRoots` default to
- * empty like the form does), `dirs` is sent only when the registration holds
- * an explicit non-empty object — auto-detected `resolvedDirs` are never
- * solidified into the config — and `allowedLinks` is the existing list plus
- * the granted mount, deduplicated.
+ * empty like the form does), retired per-project `dirs` mappings are never
+ * sent back, and `allowedLinks` is the existing list plus the granted mount,
+ * deduplicated.
  */
 function buildAuthorizeLinkPayload(project, mount) {
   if (!project || typeof project.id !== 'string' || !project.id) return null;
-  const payload = {
+  return {
     id: project.id,
     edit: true,
     root: project.root,
@@ -4169,16 +4200,19 @@ function buildAuthorizeLinkPayload(project, mount) {
     trackerRoots: Array.isArray(project.trackerRoots) ? project.trackerRoots : [],
     allowedLinks: mergeAllowedLinks(project, mount),
   };
-  const dirs = project.dirs && typeof project.dirs === 'object' && !Array.isArray(project.dirs) &&
-    Object.keys(project.dirs).length ? project.dirs : null;
-  if (dirs) payload.dirs = dirs;
-  return payload;
 }
 
 function openForm(kind,project) {
+  if (kind === 'project-settings' && !project) return;
   const dialog = $('#editor');
-  dialog.innerHTML = dialogTitle(project ? t('form.manageProjectTitle') : kind === 'project' ? t('form.registerProjectTitle') : t('form.registerHandoffTitle'), 'editor') +
-    registrationFormMarkup(kind, project, { isDesktop: Boolean(desktop) });
+  const title = kind === 'project-settings'
+    ? t('form.projectSettingsTitle')
+    : (project ? t('form.manageProjectTitle') : kind === 'project' ? t('form.registerProjectTitle') : t('form.registerHandoffTitle'));
+  const detail = kind === 'project-settings'
+    ? (project.name ? project.name + ' · ' + project.root : project.root)
+    : (kind === 'project' && project ? t('form.manageProjectDetail') : '');
+  dialog.innerHTML = dialogTitle(title, 'editor', detail) +
+    registrationFormMarkup(kind, project, { isDesktop: Boolean(desktop), defaultScanDirs: state.defaultScanDirs });
   dialog.showModal();
 }
 
@@ -4401,7 +4435,56 @@ const closeNavigationDrawer = hasDom
   ? bindNavigationMenu($('#sidebar'), $('#menu'), matchMedia('(max-width: 880px)'), draw)
   : null;
 
+async function submitOverlayMark(payload, { feedbackEl = null, triggerEl = null, noteInput = null } = {}) {
+  if (!desktop?.setOverlayMark) return { ok: false, code: 'readOnly' };
+  if (feedbackEl) {
+    feedbackEl.hidden = true;
+    feedbackEl.innerHTML = '';
+  }
+  if (triggerEl) triggerEl.disabled = true;
+  refresher.invalidate();
+  try {
+    const result = await desktop.setOverlayMark(payload);
+    if (result?.ok) {
+      if (noteInput) delete noteInput.dataset.overlayNoteDirty;
+      await refreshAfterAcceptance();
+      return result;
+    }
+    if (result?.code === 'conflict') {
+      const msg = result.error || t('desktop.overlay.conflict');
+      if (feedbackEl) {
+        feedbackEl.hidden = false;
+        feedbackEl.innerHTML = '<span class="overlay-tone-warn">' + esc(msg) + '</span> ' +
+          '<button type="button" class="button" data-overlay-refresh="true">' + esc(t('overlays.interactive.refreshNow')) + '</button>';
+      }
+      toast(msg);
+      return result;
+    }
+    const msg = result?.error || t('overlays.interactive.saveFailed');
+    if (feedbackEl) {
+      feedbackEl.hidden = false;
+      feedbackEl.innerHTML = '<span class="overlay-tone-danger">' + esc(msg) + '</span>';
+    }
+    toast(msg);
+    return result;
+  } catch (error) {
+    const msg = error?.message || t('overlays.interactive.saveFailed');
+    if (feedbackEl) {
+      feedbackEl.hidden = false;
+      feedbackEl.innerHTML = '<span class="overlay-tone-danger">' + esc(msg) + '</span>';
+    }
+    toast(msg);
+    return { ok: false, error: msg };
+  } finally {
+    if (triggerEl) triggerEl.disabled = false;
+  }
+}
+
 if (hasDom) {
+  document.addEventListener('input', event => {
+    const noteEl = event.target?.closest?.('[data-overlay-note]');
+    if (noteEl) noteEl.dataset.overlayNoteDirty = 'true';
+  });
   document.addEventListener('click',async event => {
     if (state.overlayMenuOpen && !event.target.closest?.('[data-overlay-menu-wrap]')) {
       state.overlayMenuOpen = false;
@@ -4409,7 +4492,7 @@ if (hasDom) {
       if (pop) pop.hidden = true;
       $('[data-overlay-menu-toggle]')?.setAttribute('aria-expanded', 'false');
     }
-    const target = event.target.closest('[data-accept-ticket],[data-save-human-acceptance],[data-confirm-accept-action],[data-cancel-accept-action],[data-authorize-link],[data-doc],[data-anchor],[data-copy],[data-dismiss],[data-add],[data-demo-project],[data-manage],[data-remove],[data-delete-handoff],[data-handoff-refresh],[data-check],[data-mode],[data-skills-tab],[data-skills-refresh],[data-skills-baseline],[data-skill-root-switch],[data-skill-root-reset],[data-skill-root-standard],[data-skill-cli-run],[data-skill-cli-update-all],[data-skill-cli-cancel],[data-skill-job-toggle],[data-skill-job-dismiss],[data-skill-open-terminal],[data-skill-upstream-info],[data-skill-page],[data-capability-filter],[data-capability-node],[data-skill-select],[data-scroll],[data-toggle],[data-actionable-toggle],[data-waiting-toggle],[data-checking-toggle],[data-human-toggle],[data-issue-filter],[data-overlay-menu-toggle],[data-overlay-layer-toggle],[data-overlay-manage-states],[data-overlay-custom-guide],[data-work-state-add],[data-work-state-remove],[data-work-state-reset],[data-open-local-overlays],[data-work-quick-set],[data-task-filter],[data-task-note-toggle],[data-glossary-category],[data-glossary-file],[data-knowledge-source],[data-knowledge-type],[data-knowledge-lifecycle],[data-knowledge-retry],[data-doc-tree-expand],[data-doc-tree-retry],[data-search-open],[data-search-index],[data-pick],[data-config-check],[data-dock-back],[data-dock-clear],[data-dock-collapse],[data-dock-expand],[data-dock-open],[data-copy-code],[data-work-save],[data-work-clear]');
+    const target = event.target.closest('[data-accept-ticket],[data-save-human-acceptance],[data-confirm-accept-action],[data-cancel-accept-action],[data-overlay-option],[data-overlay-clear],[data-overlay-save-note],[data-overlay-refresh],[data-authorize-link],[data-doc],[data-anchor],[data-copy],[data-dismiss],[data-open-update],[data-update-action],[data-add],[data-demo-project],[data-manage],[data-remove],[data-delete-handoff],[data-handoff-refresh],[data-check],[data-mode],[data-skills-tab],[data-skills-refresh],[data-skills-baseline],[data-skill-root-switch],[data-skill-root-reset],[data-skill-root-standard],[data-skill-cli-run],[data-skill-cli-update-all],[data-skill-cli-cancel],[data-skill-job-toggle],[data-skill-job-dismiss],[data-skill-open-terminal],[data-skill-upstream-info],[data-skill-page],[data-capability-filter],[data-capability-node],[data-skill-select],[data-scroll],[data-toggle],[data-actionable-toggle],[data-waiting-toggle],[data-checking-toggle],[data-human-toggle],[data-issue-filter],[data-overlay-menu-toggle],[data-overlay-layer-toggle],[data-overlay-layer-move],[data-overlay-custom-guide],[data-overlay-migration-preview],[data-overlay-migration-export],[data-glossary-category],[data-glossary-file],[data-knowledge-source],[data-knowledge-type],[data-knowledge-lifecycle],[data-knowledge-retry],[data-doc-tree-expand],[data-doc-tree-retry],[data-search-open],[data-search-index],[data-pick],[data-config-check],[data-dock-back],[data-dock-clear],[data-dock-collapse],[data-dock-expand],[data-dock-open],[data-dock-reveal],[data-copy-code],[data-project-settings],[data-global-settings]');
     if (!target) return;
     const data = target.dataset;
     if (data.acceptTicket !== undefined) {
@@ -4472,26 +4555,57 @@ if (hasDom) {
         editor.dataset.dirty = 'false';
         await refreshAfterAcceptance();
       }
-    } else if (data.workQuickSet) {
+    } else if (data.overlayOption !== undefined || data.overlayClear !== undefined || data.overlaySaveNote !== undefined) {
       event.preventDefault();
-      target.disabled = true;
-      try { await setTicketWork(data.project, data.path, undefined, data.workQuickSet); }
-      finally { target.disabled = false; }
-    } else if (data.workSave !== undefined || data.workClear !== undefined) {
-      // Workbench-local in-progress bar of the ticket detail: save the
-      // one-line work note, or clear the mark. Neither touches the project.
-      event.preventDefault();
-      const bar = target.closest('.dock-in-progress');
-      if (!bar) return;
-      const clearing = data.workClear !== undefined;
-      const note = clearing ? undefined : String(bar.querySelector('[data-work-note]')?.value ?? '');
-      target.disabled = true;
-      try {
-        if (clearing) await clearTicketWork(data.project, data.path);
-        else await setTicketWork(data.project, data.path, note);
-      } finally {
-        target.disabled = false;
+      if (!desktop?.setOverlayMark) return;
+      const section = target.closest('[data-overlay-interactive-layer]');
+      if (!section) return;
+      const layerId = section.dataset.overlayInteractiveLayer;
+      const projectId = section.dataset.overlayProject;
+      const ticketPath = section.dataset.overlayTicket;
+      const selectionMode = section.dataset.overlaySelection;
+      const seenRecordVersion = section.dataset.overlayRecordVersion || null;
+      const currentSelected = (section.dataset.overlaySelected || '').split(',').filter(Boolean);
+      const noteInput = section.querySelector('[data-overlay-note]');
+      const currentNote = noteInput ? String(noteInput.value ?? '') : '';
+      const project = state.projects.find(item => item.id === projectId);
+      const declaredOptions = project?.overlayLayers?.find(layer => layer?.id === layerId)?.interactive?.options ?? [];
+      const declaredIds = new Set(declaredOptions.map(opt => opt.id));
+
+      let nextSelected = currentSelected;
+      let nextNote = currentNote;
+      if (data.overlayClear !== undefined) {
+        nextSelected = [];
+        nextNote = '';
+      } else if (data.overlayOption !== undefined) {
+        const optId = data.overlayOption;
+        if (selectionMode === 'single') {
+          nextSelected = currentSelected.length === 1 && currentSelected[0] === optId ? [] : [optId];
+          if (!nextSelected.length) nextNote = '';
+        } else {
+          const baseSet = new Set(declaredIds.size ? currentSelected.filter(id => declaredIds.has(id)) : currentSelected);
+          if (baseSet.has(optId)) baseSet.delete(optId);
+          else baseSet.add(optId);
+          nextSelected = declaredOptions.length
+            ? declaredOptions.map(opt => opt.id).filter(id => baseSet.has(id))
+              .concat(currentSelected.filter(id => !declaredIds.has(id)))
+            : [...baseSet];
+          if (!nextSelected.length) nextNote = '';
+        }
       }
+
+      const feedbackEl = section.querySelector('[data-overlay-feedback]');
+      await submitOverlayMark({
+        projectId,
+        layerId,
+        ticketPath,
+        seenRecordVersion,
+        selected: nextSelected,
+        note: nextNote,
+      }, { feedbackEl, triggerEl: target, noteInput });
+    } else if (data.overlayRefresh !== undefined) {
+      event.preventDefault();
+      await refreshAfterAcceptance();
     } else if (data.searchOpen) {
       closeNavigationDrawer();
       openSearchDialog();
@@ -4525,6 +4639,15 @@ if (hasDom) {
         if (result && !result.ok) toast(result.error || t('common.openFileFailed'));
       } else {
         await copy(data.dockOpen);
+      }
+    } else if (data.dockReveal) {
+      // Reveal the open document in the system file manager (desktop only);
+      // in the browser the path falls back to the clipboard like "open original".
+      if (desktop?.revealFile) {
+        const result = await desktop.revealFile(data.dockReveal);
+        if (result && !result.ok) toast(result.error || t('common.revealFileFailed'));
+      } else {
+        await copy(data.dockReveal);
       }
     } else if (data.configCheck !== undefined) {
       event.preventDefault();
@@ -4565,32 +4688,18 @@ if (hasDom) {
     else if (data.pick) {
       const form = target.closest('form');
       const errorEl = form?.querySelector('.form-error');
-      if (PROJECT_DIR_PICK_FIELDS.has(data.pick)) {
-        const rootVal = String(form?.querySelector('[name="root"]')?.value ?? '').trim();
-        if (!rootVal) {
-          if (errorEl) errorEl.textContent = t('form.pickRootFirst');
-          return;
-        }
-        const picked = await desktop?.pickFolder();
-        if (!picked) return;
-        const rel = toProjectRelativeDir(rootVal, picked);
-        if (rel === null) {
-          if (errorEl) errorEl.textContent = t('form.pickInsideRoot');
-          return;
-        }
+      const value = data.pick === 'root' ? await desktop?.pickFolder() : await desktop?.pickMarkdownFile();
+      const input = form?.querySelector('[name="' + (data.pick === 'root' ? 'root' : 'file') + '"]');
+      if (value && input) {
+        input.value = value;
         if (errorEl) errorEl.textContent = '';
-        const input = form?.querySelector('[name="' + data.pick + '"]');
-        if (input) input.value = rel;
-      } else {
-        const value = data.pick === 'root' ? await desktop?.pickFolder() : await desktop?.pickMarkdownFile();
-        const input = form?.querySelector('[name="' + (data.pick === 'root' ? 'root' : 'file') + '"]');
-        if (value && input) {
-          input.value = value;
-          if (errorEl) errorEl.textContent = '';
-        }
       }
     }
     else if (data.dismiss) $('#' + data.dismiss).close();
+    else if (data.globalSettings !== undefined) {
+      event.preventDefault();
+      openGlobalSettingsForm();
+    }
     else if (data.openUpdate !== undefined) {
       event.preventDefault();
       await openUpdateDialog({ autoCheck: false });
@@ -4602,6 +4711,7 @@ if (hasDom) {
     else if (data.add) { closeNavigationDrawer(); openForm(data.add); }
     else if (data.demoProject !== undefined) { event.preventDefault(); await loadDemoProject(target); }
     else if (data.manage) openForm('project',state.projects.find(item => item.id === data.manage));
+    else if (data.projectSettings) openForm('project-settings',state.projects.find(item => item.id === data.projectSettings));
     else if (data.actionableToggle !== undefined) {
       state.actionableOpen = !state.actionableOpen;
       paint();
@@ -4624,113 +4734,162 @@ if (hasDom) {
       if (pop) pop.hidden = !state.overlayMenuOpen;
       target.setAttribute('aria-expanded', String(state.overlayMenuOpen));
       if (state.overlayMenuOpen) {
-        pop?.querySelector('[data-overlay-layer-toggle]')?.focus({ preventScroll: true });
+        (pop?.querySelector('[data-overlay-layer-toggle]') ?? pop?.querySelector('[data-overlay-custom-guide]'))?.focus({ preventScroll: true });
       }
     } else if (data.overlayLayerToggle) {
       const layerId = data.overlayLayerToggle;
       if (overlayRefreshing) return;
       const [, projectId] = route();
       const project = state.projects.find(item => item.id === projectId);
-      const layers = projectOverlayLayers(project, state.overlayPrefs);
-      const nextEnabled = !isOverlayLayerEnabled(layerId, state.overlayPrefs, layers);
+      const { enabledMap, order, layers } = resolveProjectOverlayContext(project, state);
+      const nextEnabled = !isOverlayLayerEnabled(layerId, enabledMap, layers);
+      const menuScrollTop = $('#overlay-menu-popover .overlay-menu-list')?.scrollTop ?? 0;
+      const saveProjectEnabled = enabled => {
+        if (projectId) {
+          const prev = state.projectOverlayPrefs[projectId] ?? { enabled: {}, order: [] };
+          state.projectOverlayPrefs = {
+            ...state.projectOverlayPrefs,
+            [projectId]: {
+              enabled: { ...prev.enabled, [layerId]: enabled },
+              order: prev.order ?? order,
+            },
+          };
+          writeProjectOverlayPrefs(localStorage, state.projectOverlayPrefs);
+        } else {
+          state.overlayPrefs = { ...state.overlayPrefs, [layerId]: enabled };
+          writeOverlayPrefs(localStorage, state.overlayPrefs);
+        }
+      };
       if (layerId === 'assessment' && nextEnabled) {
         overlayRefreshing = true;
         target.disabled = true;
-        try { await reopenOverlayLayer(layerId); }
+        try { await reopenOverlayLayer(layerId, projectId); }
         catch {
-          state.overlayPrefs = { ...state.overlayPrefs, [layerId]: false };
-          writeOverlayPrefs(localStorage, state.overlayPrefs);
+          saveProjectEnabled(false);
           paint();
           toast(t('common.temporarilyUnavailable'));
         }
         finally { overlayRefreshing = false; }
       } else {
-        state.overlayPrefs = { ...state.overlayPrefs, [layerId]: nextEnabled };
-        writeOverlayPrefs(localStorage, state.overlayPrefs);
+        saveProjectEnabled(nextEnabled);
         paint();
       }
-      document.querySelector('[data-overlay-layer-toggle="' + CSS.escape(layerId) + '"]')?.focus({ preventScroll: true });
-    } else if (data.overlayManageStates !== undefined) {
-      state.overlayMenuOpen = false;
-      const pop = $('#overlay-menu-popover');
-      if (pop) pop.hidden = true;
-      $('[data-overlay-menu-toggle]')?.setAttribute('aria-expanded', 'false');
-      const dialog = $('#editor');
-      dialog.innerHTML = workStatesDialogMarkup(state.workStates);
-      dialog.showModal();
-      dialog.querySelector('input[name="state-label"]')?.focus({ preventScroll: true });
+      const nextList = $('#overlay-menu-popover .overlay-menu-list');
+      if (nextList) nextList.scrollTop = menuScrollTop;
+      const nextBtn = document.querySelector('[data-overlay-layer-toggle="' + CSS.escape(layerId) + '"]');
+      nextBtn?.focus({ preventScroll: true });
+      nextBtn?.scrollIntoView?.({ block: 'nearest' });
+    } else if (data.overlayLayerMove) {
+      const layerId = data.overlayLayerMove;
+      const dir = data.overlayMoveDir;
+      const [, projectId] = route();
+      const project = state.projects.find(item => item.id === projectId);
+      if (!project || !projectId) return;
+      const { order, layers } = resolveProjectOverlayContext(project, state);
+      const prev = state.projectOverlayPrefs[projectId] ?? { enabled: {}, order: [] };
+      const nextOrder = moveOverlayLayer(layers, order, layerId, dir);
+      const menuScrollTop = $('#overlay-menu-popover .overlay-menu-list')?.scrollTop ?? 0;
+      state.projectOverlayPrefs = {
+        ...state.projectOverlayPrefs,
+        [projectId]: {
+          enabled: { ...prev.enabled },
+          order: nextOrder,
+        },
+      };
+      writeProjectOverlayPrefs(localStorage, state.projectOverlayPrefs);
+      paint();
+      const nextList = $('#overlay-menu-popover .overlay-menu-list');
+      if (nextList) nextList.scrollTop = menuScrollTop;
+      const sameBtn = document.querySelector('[data-overlay-layer-move="' + CSS.escape(layerId) + '"][data-overlay-move-dir="' + CSS.escape(dir) + '"]');
+      const altDir = dir === 'up' ? 'down' : 'up';
+      const altBtn = document.querySelector('[data-overlay-layer-move="' + CSS.escape(layerId) + '"][data-overlay-move-dir="' + CSS.escape(altDir) + '"]');
+      const fallbackToggle = document.querySelector('[data-overlay-layer-toggle="' + CSS.escape(layerId) + '"]');
+      const focusTarget = (sameBtn && !sameBtn.disabled) ? sameBtn : (altBtn && !altBtn.disabled) ? altBtn : fallbackToggle;
+      focusTarget?.focus({ preventScroll: true });
+      focusTarget?.scrollIntoView?.({ block: 'nearest' });
     } else if (data.overlayCustomGuide !== undefined) {
       state.overlayMenuOpen = false;
       const pop = $('#overlay-menu-popover');
       if (pop) pop.hidden = true;
       $('[data-overlay-menu-toggle]')?.setAttribute('aria-expanded', 'false');
-      const [, projectId, featureId] = route();
+      const [, projectId] = route();
       const project = state.projects.find(item => item.id === projectId) ?? null;
-      const feature = project?.features?.find(item => item.id === featureId) ?? (project ? current(project) : null);
-      let localDir = '';
-      if (project?.id && desktop?.getLocalOverlaysDir) {
-        try {
-          const res = await desktop.getLocalOverlaysDir(project.id);
-          if (res?.ok && res.dir) localDir = res.dir;
-        } catch {}
-      }
-      const diagnostics = [
-        ...(feature?.overlayDiagnostics ?? []),
-        ...(project?.overlayDiagnostics ?? []),
-      ].filter(item => item?.layerId !== 'assessment');
+      const diagnostics = (project?.overlayDiagnostics ?? []).filter(item => item?.layerId !== 'assessment');
       const dialog = $('#editor');
+      state.overlayMigrationPreview = null;
+      state.overlayMigrationNotice = null;
       dialog.innerHTML = customOverlayGuideDialogMarkup({
         project,
-        feature,
-        isDesktop: Boolean(desktop?.openLocalOverlaysDir),
-        localDir,
         diagnostics,
         locale: state.locale,
+        desktopCapable: Boolean(desktop?.previewLegacyOverlayMigration),
       });
       dialog.showModal();
-    } else if (data.openLocalOverlays) {
-      event.preventDefault();
-      if (!desktop?.openLocalOverlaysDir) return;
+    } else if (data.overlayMigrationPreview !== undefined) {
+      if (!desktop?.previewLegacyOverlayMigration) return;
+      const [, projectId] = route();
+      const project = state.projects.find(item => item.id === projectId) ?? null;
+      if (!project) return;
       target.disabled = true;
-      try {
-        const res = await desktop.openLocalOverlaysDir(data.openLocalOverlays);
-        if (res && !res.ok) toast(res.error || t('common.openFolderFailed'));
-      } finally {
-        target.disabled = false;
-      }
-    } else if (data.workStateAdd !== undefined) {
-      const form = target.closest('[data-work-states-form]');
-      const listEl = form?.querySelector('[data-work-state-list]');
-      if (!listEl) return;
-      const count = listEl.querySelectorAll('[data-work-state-row]').length;
-      if (count >= OVERLAY_MAX_WORK_STATES) return;
-      listEl.insertAdjacentHTML('beforeend', workStateRowMarkup({ id: '', label: '', tone: 'info' }, count, count + 1));
-      syncWorkStateEditorControls(form);
-      listEl.lastElementChild?.querySelector('input[name="state-label"]')?.focus({ preventScroll: true });
-    } else if (data.workStateRemove !== undefined) {
-      const form = target.closest('[data-work-states-form]');
-      const listEl = form?.querySelector('[data-work-state-list]');
-      if (!listEl || listEl.querySelectorAll('[data-work-state-row]').length <= 1) return;
-      target.closest('[data-work-state-row]')?.remove();
-      syncWorkStateEditorControls(form);
-    } else if (data.workStateReset !== undefined) {
-      const form = target.closest('[data-work-states-form]');
-      const errorEl = form?.querySelector('.form-error');
-      target.disabled = true;
-      if (errorEl) errorEl.textContent = '';
-      try {
-        const res = await api('/api/work-states', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reset: true }),
+      const preview = await desktop.previewLegacyOverlayMigration({ projectId: project.id });
+      const diagnostics = (project?.overlayDiagnostics ?? []).filter(item => item?.layerId !== 'assessment');
+      state.overlayMigrationPreview = preview?.ok ? preview : null;
+      state.overlayMigrationNotice = preview?.ok
+        ? null
+        : { tone: 'danger', text: preview?.error || t('overlays.guide.migrationExportFailed', { error: '' }) };
+      const dialog = $('#editor');
+      if (dialog?.open) {
+        dialog.innerHTML = customOverlayGuideDialogMarkup({
+          project,
+          diagnostics,
+          locale: state.locale,
+          desktopCapable: true,
+          migrationPreview: state.overlayMigrationPreview,
+          migrationNotice: state.overlayMigrationNotice,
         });
-        state.workStates = res.workStates ?? [];
-        $('#editor').close();
-        await load();
-        toast(t('overlays.workStates.resetDone'));
-      } catch (error) {
-        if (errorEl) errorEl.textContent = error.message;
-      } finally {
+      }
+    } else if (data.overlayMigrationExport !== undefined) {
+      if (!desktop?.exportLegacyOverlayMigration) return;
+      const [, projectId] = route();
+      const project = state.projects.find(item => item.id === projectId) ?? null;
+      if (!project) return;
+      target.disabled = true;
+      const res = await desktop.exportLegacyOverlayMigration({ projectId: project.id });
+      if (!res?.canceled) {
+        const diagnostics = (project?.overlayDiagnostics ?? []).filter(item => item?.layerId !== 'assessment');
+        if (res?.ok) {
+          state.overlayMigrationNotice = {
+            tone: 'info',
+            text: t('overlays.guide.migrationExportedNotice', {
+              written: res.written?.length ?? 0,
+              dir: res.exportDir ?? '',
+              unchanged: res.unchanged?.length ?? 0,
+              conflicts: res.skippedConflicts?.length ?? 0,
+            }),
+          };
+        } else if (res?.code === 'protectedTarget') {
+          state.overlayMigrationNotice = {
+            tone: 'warn',
+            text: t('overlays.guide.migrationExportProtected'),
+          };
+        } else {
+          state.overlayMigrationNotice = {
+            tone: 'danger',
+            text: t('overlays.guide.migrationExportFailed', { error: res?.error || res?.code || '' }),
+          };
+        }
+        const dialog = $('#editor');
+        if (dialog?.open) {
+          dialog.innerHTML = customOverlayGuideDialogMarkup({
+            project,
+            diagnostics,
+            locale: state.locale,
+            desktopCapable: true,
+            migrationPreview: state.overlayMigrationPreview,
+            migrationNotice: state.overlayMigrationNotice,
+          });
+        }
+      } else {
         target.disabled = false;
       }
     } else if (data.issueFilter) {
@@ -4739,14 +4898,6 @@ if (hasDom) {
         chip.setAttribute('aria-pressed',String(chip.dataset.issueFilter === state.issueFilter));
       }
       applyIssueFilter();
-    } else if (data.taskFilter) {
-      state.taskFilter = data.taskFilter;
-      paint();
-      document.querySelector('[data-task-filter="' + state.taskFilter + '"]')?.focus({preventScroll:true});
-    } else if (data.taskNoteToggle !== undefined) {
-      const index = Number(data.taskNoteToggle);
-      toggleTaskNote(index);
-      document.querySelector('[data-task-note-toggle="' + index + '"]')?.focus({preventScroll:true});
     } else if (data.glossaryCategory) {
       state.glossaryCategory = data.glossaryCategory;
       paint();
@@ -4943,6 +5094,29 @@ if (hasDom) {
 
   document.addEventListener('submit',async event => {
     const form = event.target;
+    if (form?.getAttribute?.('id') === 'global-settings-form') {
+      event.preventDefault();
+      const save = form.querySelector('[type="submit"]');
+      const errorEl = form.querySelector('.form-error');
+      save.disabled = true;
+      if (errorEl) errorEl.textContent = '';
+      try {
+        const value = String(form.querySelector('[name="defaultScanDirs"]')?.value ?? '');
+        const res = await api('/api/settings/scan-dirs', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ defaultScanDirs: value }),
+        });
+        state.defaultScanDirs = res.defaultScanDirs ?? [];
+        $('#editor').close();
+        toast(t('globalSettings.saved'));
+      } catch (error) {
+        if (errorEl) errorEl.textContent = error.message;
+      } finally {
+        save.disabled = false;
+      }
+      return;
+    }
     if (form?.getAttribute?.('id') === 'skill-root-form') {
       event.preventDefault();
       const save = form.querySelector('[type="submit"]');
@@ -4961,39 +5135,6 @@ if (hasDom) {
       }
       return;
     }
-    if (form?.matches?.('[data-work-states-form]')) {
-      event.preventDefault();
-      const save = form.querySelector('[type="submit"]');
-      const errorEl = form.querySelector('.form-error');
-      const rows = [...form.querySelectorAll('[data-work-state-row]')];
-      const workStates = rows.map(row => ({
-        id: String(row.querySelector('input[name="state-id"]')?.value ?? '').trim(),
-        label: String(row.querySelector('input[name="state-label"]')?.value ?? '').trim(),
-        tone: String(row.querySelector('select[name="state-tone"]')?.value ?? 'accent'),
-      })).filter(item => item.label);
-      if (!workStates.length) {
-        if (errorEl) errorEl.textContent = t('overlays.workStates.emptyError');
-        return;
-      }
-      save.disabled = true;
-      if (errorEl) errorEl.textContent = '';
-      try {
-        const res = await api('/api/work-states', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ workStates }),
-        });
-        state.workStates = res.workStates ?? workStates;
-        $('#editor').close();
-        await load();
-        toast(t('overlays.workStates.saved'));
-      } catch (error) {
-        if (errorEl) errorEl.textContent = error.message;
-      } finally {
-        save.disabled = false;
-      }
-      return;
-    }
     if (!isRegistrationForm(form)) return;
     event.preventDefault();
     const save = form.querySelector('[type="submit"]');
@@ -5005,7 +5146,7 @@ if (hasDom) {
       await mutate(form.dataset.endpoint, payload);
       $('#editor').close();
       await load();
-      toast(t('form.registrationSaved'));
+      toast(form.dataset.formMode === 'settings' ? t('form.settingsSaved') : t('form.registrationSaved'));
     } catch (error) { if (errorEl) errorEl.textContent = error.message; }
     finally { save.disabled = false; }
   });
@@ -5021,24 +5162,6 @@ if (hasDom) {
       state.decisionFilter = event.target.value || 'all';
       paint();
       $('#decision-filter')?.focus({ preventScroll: true });
-    } else if (event.target.matches('[data-work-state-select]')) {
-      const select = event.target;
-      const bar = select.closest('.dock-in-progress');
-      const note = bar ? String(bar.querySelector('[data-work-note]')?.value ?? '') : undefined;
-      const stateId = String(select.value || '').trim();
-      if (!stateId) return;
-      select.disabled = true;
-      void setTicketWork(select.dataset.project, select.dataset.path, note, stateId).finally(() => { select.disabled = false; });
-    } else if (event.target.matches('[data-work-state-quick]')) {
-      const select = event.target;
-      const stateId = String(select.value || '').trim();
-      if (!stateId) return;
-      select.disabled = true;
-      void setTicketWork(select.dataset.project, select.dataset.path, undefined, stateId).finally(() => { select.disabled = false; });
-    } else if (event.target.matches('[data-work-states-form] select[name="state-tone"]')) {
-      const row = event.target.closest('[data-work-state-row]');
-      const swatch = row?.querySelector('.work-state-swatch');
-      if (swatch) swatch.className = 'work-state-swatch overlay-tone-' + event.target.value;
     } else if (event.target.matches('[data-doc-include-text]')) {
       state.docTreeIncludeText = Boolean(event.target.checked);
       const projectId = event.target.closest('[data-doc-tree]')?.dataset.project || route()[1] || '';
@@ -5294,11 +5417,6 @@ if (hasDom) {
       selectDetail('issue', issueTarget.projectId, issueTarget.docPath);
       return;
     }
-    const taskRowEl = taskRowClickTarget(event.target, window.getSelection?.()?.toString());
-    if (taskRowEl) {
-      activateTaskRow(taskRowEl);
-      return;
-    }
     const glossaryCardEl = glossaryCardClickTarget(event.target, window.getSelection?.()?.toString());
     if (glossaryCardEl) {
       selectDetail('doc', glossaryCardEl.dataset.ctxProject, glossaryCardEl.dataset.ctxDoc);
@@ -5341,15 +5459,9 @@ if (hasDom) {
     }
   });
 
-  // Enter or Space on a focused task row activates it like a click on its chrome.
+  // Enter or Space on a focused glossary card opens its source document.
   main.addEventListener('keydown', event => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
-    const row = event.target.closest?.('.task-row[data-task-open]');
-    if (row && event.target === row) {
-      event.preventDefault();
-      activateTaskRow(row);
-      return;
-    }
     const card = event.target.closest?.('.glossary-card[data-glossary-open]');
     if (!card || event.target !== card) return;
     event.preventDefault();
@@ -5384,15 +5496,33 @@ if (hasDom) {
       // the absolute path) so the menu itself reveals what the copy actions
       // will put on the clipboard.
       if (item.type === 'path') return '<div class="context-menu-path" title="' + esc(item.abs || item.label) + '">' + uiIcon(item.icon) + '<span>' + esc(item.label) + '</span></div>';
+      if (item.type === 'heading') {
+        return '<div class="context-menu-heading" role="presentation"><span>' + esc(item.label) + '</span>' +
+          (item.meta ? '<span class="context-menu-heading-meta">' + esc(item.meta) + '</span>' : '') + '</div>';
+      }
+      if (item.type === 'hint') {
+        const tone = item.tone ? ' overlay-tone-' + esc(item.tone) : '';
+        return '<div class="context-menu-hint' + tone + '" role="presentation">' + esc(item.label) + '</div>';
+      }
+      if (item.type === 'overlay-option') {
+        const role = item.role || 'menuitemcheckbox';
+        const toneClass = item.tone ? ' overlay-tone-' + esc(item.tone) : '';
+        return '<button type="button" role="' + esc(role) + '" aria-checked="' + Boolean(item.checked) + '"' +
+          ' class="context-menu-item context-menu-overlay-option' + toneClass + (item.checked ? ' is-checked' : '') + '"' +
+          ' data-ctx-action-index="' + idx + '"' + (item.disabled ? ' disabled' : '') + '>' +
+          '<span class="context-menu-check" aria-hidden="true">' + (item.checked ? '✓' : '') + '</span>' +
+          '<span class="context-menu-option-label">' + esc(item.label) + '</span></button>';
+      }
       return '<button type="button" role="menuitem" class="context-menu-item' + (item.danger ? ' danger' : '') +
-        '" data-ctx-action-index="' + idx + '">' + uiIcon(item.icon) + '<span>' + esc(item.label) + '</span></button>';
+        '" data-ctx-action-index="' + idx + '"' + (item.disabled ? ' disabled' : '') + '>' + uiIcon(item.icon) + '<span>' + esc(item.label) + '</span></button>';
     }).join('');
     contextMenuEl.hidden = false;
     const rect = contextMenuEl.getBoundingClientRect();
     const pos = clampMenuPosition(x, y, rect.width, rect.height, window.innerWidth, window.innerHeight);
     contextMenuEl.style.left = pos.left + 'px';
     contextMenuEl.style.top = pos.top + 'px';
-    contextMenuEl.querySelector('.context-menu-item')?.focus({ preventScroll: true });
+    contextMenuEl.scrollTop = 0;
+    contextMenuEl.querySelector('.context-menu-item:not(:disabled)')?.focus({ preventScroll: true });
   };
   const runContextMenuAction = async item => {
     closeContextMenu();
@@ -5421,6 +5551,9 @@ if (hasDom) {
       commitProjectOrder(orderProjectIds(state.projects, actionMap[item.action], item.payload));
     } else if (item.action === 'sort-projects-name') {
       commitProjectOrder(orderProjectIds(state.projects, 'sort-name'));
+    } else if (item.action === 'project-settings') {
+      const project = state.projects.find(entry => entry.id === item.payload);
+      if (project) openForm('project-settings', project);
     } else if (item.action === 'manage-project') {
       const project = state.projects.find(entry => entry.id === item.payload);
       if (project) openForm('project', project);
@@ -5440,12 +5573,9 @@ if (hasDom) {
       const project = state.projects.find(entry => entry.id === item.payload?.projectId);
       const prompt = buildCheckPrompt(project, item.payload?.path);
       if (prompt) await copy(prompt);
-    } else if (item.action === 'ticket-work-set') {
-      await setTicketWork(item.payload.projectId, item.payload.path, undefined, item.payload.state);
-    } else if (item.action === 'ticket-work-clear') {
-      await clearTicketWork(item.payload.projectId, item.payload.path);
-    } else if (item.action === 'ticket-work-note') {
-      focusDockWorkNote(item.payload.projectId, item.payload.path);
+    } else if (item.action === 'overlay-mark') {
+      if (!desktop?.setOverlayMark || item.disabled) return;
+      await submitOverlayMark(item.payload);
     }
   };
 
@@ -5468,19 +5598,23 @@ if (hasDom) {
       if (!project || !relPath) return;
       event.preventDefault();
       const hasCheckPrompt = Boolean(buildCheckPrompt(project, relPath));
-      // A ticket menu also offers the workbench-local "in progress" toggle,
-      // so the ticket's current record decides which item it shows.
-      const issue = docEl.dataset.ctxKind === 'issue' ? findDockRecord(project, { type: 'issue', path: relPath })?.record : null;
+      const kind = docEl.dataset.ctxKind || '';
+      const issue = kind === 'issue'
+        ? (project.features ?? []).flatMap(f => f.issues ?? []).find(it => it.path === relPath) ?? null
+        : null;
+      const { enabledMap, layers } = resolveProjectOverlayContext(project, state);
       openContextMenu(event.clientX, event.clientY, buildDocMenuItems({
         project,
         relPath,
-        kind: docEl.dataset.ctxKind || '',
+        kind,
         issueKind: docEl.dataset.ctxIssueKind || '',
         mapPath: docEl.dataset.ctxMap || '',
-        issue,
-        workStates: state.workStates,
         hasCheckPrompt,
         isDesktop,
+        issue,
+        overlayLayers: layers,
+        overlayPrefs: enabledMap,
+        canWriteOverlay: Boolean(desktop?.setOverlayMark),
       }));
       return;
     }
@@ -5514,15 +5648,15 @@ if (hasDom) {
   });
 
   contextMenuEl?.addEventListener('keydown', event => {
-    const buttons = [...contextMenuEl.querySelectorAll('.context-menu-item')];
+    const buttons = [...contextMenuEl.querySelectorAll('.context-menu-item:not(:disabled)')];
     if (!buttons.length) return;
     const currentIndex = buttons.indexOf(document.activeElement);
-    if (event.key === 'ArrowDown') {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
-      buttons[(currentIndex + 1) % buttons.length].focus({ preventScroll: true });
-    } else if (event.key === 'ArrowUp') {
-      event.preventDefault();
-      buttons[(currentIndex - 1 + buttons.length) % buttons.length].focus({ preventScroll: true });
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      const next = buttons[(currentIndex + delta + buttons.length) % buttons.length];
+      next.focus({ preventScroll: true });
+      next.scrollIntoView({ block: 'nearest' });
     } else if (event.key === 'Escape') {
       event.preventDefault();
       closeContextMenu();
@@ -5535,7 +5669,12 @@ if (hasDom) {
     }
   });
   window.addEventListener('blur', closeContextMenu);
-  window.addEventListener('scroll', closeContextMenu, true);
+  // Layout shifts and scrolling the menu itself must keep the choices available.
+  for (const type of ['wheel', 'touchmove']) {
+    window.addEventListener(type, event => {
+      if (!contextMenuEl?.hidden && !contextMenuEl?.contains(event.target)) closeContextMenu();
+    }, { passive: true, capture: true });
+  }
 
   main.addEventListener('mouseover',event => {
     const card = event.target.closest('.graph .issue');
@@ -5667,23 +5806,8 @@ if (hasDom) {
       syncDockWidth();
     }
     draw();
+    scheduleOverlayMeasure();
   });
-  // Whether a status note is cut off depends on the width of the main column,
-  // which follows the window and the dock opening, closing or being resized.
-  // The pass runs one frame after the notification: toggling a note's expand
-  // button can flip the main column's scrollbar, and writing inside the
-  // callback would re-enter the observer within the same delivery cycle.
-  if (typeof ResizeObserver === 'function') {
-    let taskNoteSyncQueued = false;
-    new ResizeObserver(() => {
-      if (taskNoteSyncQueued) return;
-      taskNoteSyncQueued = true;
-      requestAnimationFrame(() => {
-        taskNoteSyncQueued = false;
-        syncTaskNoteToggles();
-      });
-    }).observe(main);
-  }
   // Keyboard navigation and Escape closing for the generic overlay popover.
   document.addEventListener('keydown', event => {
     if (!state.overlayMenuOpen) return;
@@ -5699,19 +5823,13 @@ if (hasDom) {
       return;
     }
     if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && pop?.contains(document.activeElement)) {
-      const items = [...pop.querySelectorAll('[data-overlay-layer-toggle],[data-overlay-manage-states],[data-overlay-custom-guide]')];
+      const items = [...pop.querySelectorAll('[data-overlay-layer-toggle],[data-overlay-layer-move]:not(:disabled),[data-overlay-custom-guide]')];
       if (!items.length) return;
       event.preventDefault();
       const idx = items.indexOf(document.activeElement);
       const next = items[(idx + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length];
       next?.focus({ preventScroll: true });
     }
-  });
-  // Enter inside the work-note input saves the note.
-  $('#dock')?.addEventListener('keydown', event => {
-    if (event.key !== 'Enter' || !event.target.matches?.('[data-work-note]')) return;
-    event.preventDefault();
-    event.target.closest('.dock-in-progress')?.querySelector('[data-work-save]')?.click();
   });
 
   $('#dock').addEventListener('pointerdown',event => {
@@ -5731,6 +5849,7 @@ if (hasDom) {
       dockEl.style.width = next + 'px';
       moved = true;
       syncGraphDockFit(next);
+      scheduleOverlayMeasure();
     };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
@@ -5756,6 +5875,9 @@ if (hasDom) {
   });
   // Desktop bridge pushes a nudge whenever registered project files change on
   // disk; the silent refresher's own guards still decide whether to repaint.
+  if (typeof document.fonts?.ready?.then === 'function') {
+    document.fonts.ready.then(() => scheduleOverlayMeasure({ force: true })).catch(() => {});
+  }
   if (typeof desktop?.onProjectsChanged === 'function') {
     desktop.onProjectsChanged(() => refresher.trigger());
   }
@@ -5787,6 +5909,13 @@ if (hasDom) {
     const checkbox = event.target.closest?.('[data-update-auto-check]');
     if (!checkbox || !desktop?.setAutoCheckUpdates) return;
     void desktop.setAutoCheckUpdates(Boolean(checkbox.checked));
+  });
+  $('#editor')?.addEventListener('click', event => {
+    const dialog = $('#editor');
+    if (event.target !== dialog || dialog.dataset.dialogKind !== 'update') return;
+    const st = state.update?.status;
+    if (st === 'downloading' || st === 'verifying' || st === 'installing') return;
+    dialog.close();
   });
   $('#editor')?.addEventListener('close', () => {
     if ($('#editor')?.dataset.dialogKind === 'update') delete $('#editor').dataset.dialogKind;
@@ -5858,6 +5987,7 @@ export {
   decisionPage,
   featureOptionLabel,
   featureState,
+  globalSettingsFormMarkup,
   glossaryView,
   handoffAgeLabel,
   handoffRow,
@@ -5887,6 +6017,5 @@ export {
   skillUpdateCommand,
   sliceAttention,
   specSummaryMarkup,
-  taskProgressView,
 };
 

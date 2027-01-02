@@ -259,6 +259,33 @@ test('claimed, done, human-waiting and dependency-checking tickets never enter t
   assert.deepEqual(result.data.tickets.map(t => t.id), ['1']);
 });
 
+test('recorded open tickets query as awaiting-review and leave the actionable filter', async () => {
+  const root = await makeRecordedProject();
+  const { run } = await makeRegistry({ projects: [{ id: 'lib', name: '借阅系统', root }] });
+  const recorded = await run(['tickets', '--project', 'lib', '--action', 'awaiting-review']);
+  assert.equal(recorded.exitCode, 0);
+  assert.equal(recorded.data.count, 1);
+  assert.deepEqual(recorded.data.tickets[0].action, { id: 'awaiting-review', label: '状态待核对' });
+  assert.match(recorded.data.tickets[0].reasons[0], /实施或验收记录/);
+  const actionable = await run(['tickets', '--project', 'lib', '--action', 'actionable']);
+  assert.equal(actionable.exitCode, 0);
+  assert.deepEqual(actionable.data.tickets, []);
+});
+
+async function makeRecordedProject() {
+  const root = await makeTempDir();
+  await writeTree(root, {
+    '.scratch/feat/spec.md': '# 样例规格\n\n**Status:** accepted\n',
+    '.scratch/feat/issues/01-recorded.md': ticket({
+      id: '1',
+      title: '已实施待回写',
+      status: 'open',
+      extra: '\n## 实施与验收记录\n\n2026-12-31 提交 abc123，验证通过。\n',
+    }),
+  });
+  return root;
+}
+
 test('filters narrow by spec, type and action; no match is a successful empty result', async () => {
   const { run } = await makeRegistry();
   const bySpec = await run(['tickets', '--project', 'lib', '--spec', '样例规格', '--action', 'actionable']);

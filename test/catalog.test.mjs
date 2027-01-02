@@ -20,7 +20,6 @@ import {
   listProjectKnowledge,
   parseDomainDoc,
   parseGlossary,
-  parseTaskBoard,
   parseTriageLabelsDoc,
   projectCatalog,
   resolveDependencies,
@@ -224,7 +223,75 @@ describe('spec ticket assessments', () => {
     assert.equal((await scan()).assessment.status, 'partial');
     await fs.unlink(path.join(dir, 'spec.md'));
     feature = await scan();
-    assert.equal(feature.assessment, undefined);
+    assert.deepEqual(feature.assessment, { status: 'stale', reason: 'map' });
+    assert.ok(feature.issues.every(issue => !issue.assessment && !issue.assessmentStale));
+  });
+  it('supports pure exploration map directories, skips exploration tickets, and ignores dynamic map progress sections', async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'matt-map-assessment-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const relative = '.scratch/explore';
+    const dir = path.join(root, relative);
+    await fs.mkdir(path.join(dir, 'issues'), { recursive: true });
+    const mapBase = [
+      '# Explore Map',
+      '',
+      '## 决策索引',
+      '- 确定只评估实施票',
+      '',
+      '## 当前唯一下一步',
+      '推进实施票一',
+      '',
+      '## 最新断点',
+      '等待验证',
+      '',
+      '## Frontier',
+      'Step A',
+      '',
+    ].join('\n');
+    const normalizedMap = ['# Explore Map', '', '## 决策索引', '- 确定只评估实施票'].join('\n');
+    const mapHash = createHash('sha256').update(normalizedMap, 'utf8').digest('hex');
+    await fs.writeFile(path.join(dir, 'map.md'), mapBase);
+    await fs.writeFile(path.join(dir, 'issues', '01-ticket.md'), ticket);
+    await fs.writeFile(path.join(dir, 'issues', '02-research.md'), '# Research\n\n**Type:** Research\n\nInitial notes\n');
+    await fs.writeFile(path.join(dir, 'assessment.json'), JSON.stringify({
+      ...assessment(),
+      rubricVersion: 3,
+      spec: 'map.md',
+      specHash: mapHash,
+      tickets: { 'issues/01-ticket.md': structuredClone(row) },
+    }));
+    const scan = async () => (await projectCatalog({ id: 'p', root })).features.find(feature => feature.id === relative);
+
+    let feature = await scan();
+    assert.equal(feature.kind, 'map');
+    assert.equal(feature.assessment.status, 'valid');
+    assert.equal(feature.issues[0].kind, 'implementation');
+    assert.equal(feature.issues[0].assessment.difficulty.stars, 1);
+    assert.equal(feature.issues[1].kind, 'exploration');
+    assert.equal(feature.issues[1].assessment, undefined);
+
+    // Updating dynamic map progress sections or exploration tickets keeps the assessment valid.
+    await fs.writeFile(path.join(dir, 'map.md'), mapBase
+      .replace('推进实施票一', '已切到实施票二')
+      .replace('等待验证', '已完成首轮验证')
+      .replace('Step A', 'Step B') + '\n**Updated:** 2026-12-31\n');
+    await fs.writeFile(path.join(dir, 'issues', '02-research.md'), '# Research\n\n**Type:** Research\n\nUpdated exploration notes\n');
+    feature = await scan();
+    assert.equal(feature.assessment.status, 'valid');
+    assert.equal(feature.issues[0].assessment.difficulty.stars, 1);
+
+    // Updating substantive map body marks the assessment stale with reason 'map'.
+    await fs.writeFile(path.join(dir, 'map.md'), mapBase.replace('确定只评估实施票', '调整核心边界'));
+    feature = await scan();
+    assert.deepEqual(feature.assessment, { status: 'stale', reason: 'map' });
+    assert.ok(feature.issues.every(issue => !issue.assessment && !issue.assessmentStale));
+
+    // Adding spec.md promotes the anchor to spec.md and marks map-based assessment stale with reason 'spec'.
+    await fs.writeFile(path.join(dir, 'map.md'), mapBase);
+    await fs.writeFile(path.join(dir, 'spec.md'), '# Spec\n\nFormalized scope\n');
+    feature = await scan();
+    assert.equal(feature.kind, 'both');
+    assert.deepEqual(feature.assessment, { status: 'stale', reason: 'spec' });
     assert.ok(feature.issues.every(issue => !issue.assessment && !issue.assessmentStale));
   });
   it('rejects redirected source directories even when their files have matching fingerprints', async t => {
@@ -409,226 +476,6 @@ describe('specSectionSummaries', () => {
     const markdown = '## 范围之外\n\n- 跨馆预约。\n\n## 首版范围之外\n\n- 预约费用。';
     assert.deepEqual(specSectionSummaries(markdown), [
       { id: 'scope', label: '范围之外', count: 2, body: '- 跨馆预约。\n\n- 预约费用。' },
-    ]);
-  });
-});
-
-describe('parseTaskBoard', () => {
-  it('reads the task rows of the first table headed by 任务 and 状态 and ignores the other tables', () => {
-    const markdown = [
-      '# 任务面板',
-      '',
-      '> 状态：🔴待开始 / 🟡开发中 / 🟠暂停 / 🟢已完成 / ⚫已取消',
-      '',
-      '| 状态 | 含义 |',
-      '|------|------|',
-      '| 🔴 | 待开始 |',
-      '',
-      '| 任务 | 模块 | 状态 | 最后更新 |',
-      '|------|------|------|---------|',
-      '| **[[tasks/reservation/progress\\|支持图书预约]]** | circulation | 🔴待开始 | 2026-11-28 |',
-      '| [[renewal/progress|支持到期前续借]] | circulation | 🟡开发中（下一步：补齐续借次数校验） | 2026-11-27 |',
-      '| **上线逾期提醒**（短信渠道） | notification | 🟠暂停（[[tasks/overdue-reminder/progress\\|进度]]；等待短信通道配额确认） | 2026-11-26 |',
-      '| [归还日期按闭馆时间顺延](return-date/progress.md) | circulation | 🟢已完成（规格验收通过） | 2026-11-20 |',
-      '| 导出逾期名单报表 | report | 🟡待验收（待流通组现场确认） | 2026-11-17 |',
-      '| 借阅记录检索提速 | search | 排期中 | 2026-11-15 |',
-      '| 对账脚本接入定时任务（待运维确认） | ops | ⚫已取消 | 2026-11-12 |',
-    ].join('\n');
-    assert.deepEqual(parseTaskBoard(markdown), {
-      recognized: true,
-      rows: [
-        { title: '支持图书预约', module: 'circulation', status: 'not-started', note: '待开始', updated: '2026-11-28', progressPath: '.agentic-dev/tasks/reservation/progress' },
-        { title: '支持到期前续借', module: 'circulation', status: 'in-progress', note: '开发中（下一步：补齐续借次数校验）', updated: '2026-11-27', progressPath: '.agentic-dev/tasks/renewal/progress' },
-        { title: '上线逾期提醒（短信渠道）', module: 'notification', status: 'paused', note: '暂停（进度；等待短信通道配额确认）', updated: '2026-11-26', progressPath: '.agentic-dev/tasks/overdue-reminder/progress' },
-        { title: '归还日期按闭馆时间顺延', module: 'circulation', status: 'done', note: '已完成（规格验收通过）', updated: '2026-11-20', progressPath: '.agentic-dev/tasks/return-date/progress.md' },
-        { title: '导出逾期名单报表', module: 'report', status: 'in-progress', note: '待验收（待流通组现场确认）', updated: '2026-11-17', progressPath: '' },
-        { title: '借阅记录检索提速', module: 'search', status: 'unmarked', note: '排期中', updated: '2026-11-15', progressPath: '' },
-        { title: '对账脚本接入定时任务（待运维确认）', module: 'ops', status: 'cancelled', note: '已取消', updated: '2026-11-12', progressPath: '' },
-      ],
-    });
-  });
-
-  it('resolves the progress file candidate from the links of the title and status cells', () => {
-    const markdown = [
-      '| 任务 | 模块 | 状态 |',
-      '|------|------|------|',
-      // Wiki links: a `tasks/` target gains the `.agentic-dev/` prefix, a bare target resolves
-      // against the tasks directory, a target already under `.agentic-dev/` stays as written.
-      '| **[[tasks/reservation/progress\\|支持图书预约]]** | circulation | 🔴待开始 |',
-      '| [[renewal/progress|支持到期前续借]] | circulation | 🟡开发中 |',
-      '| [[.agentic-dev/tasks/card-loss/progress|支持读者证挂失]] | circulation | 🟡开发中 |',
-      // A plain title with the link in the status cell.
-      '| **上线逾期提醒**（短信渠道） | notification | 🟠暂停（[[tasks/overdue-reminder/progress\\|进度]]；等待配额确认） |',
-      // Standard links resolve against the board directory; `.` and `..` are normalized.
-      '| [归还日期按闭馆时间顺延](return-date/progress.md) | circulation | 🟢已完成 |',
-      '| [对账脚本说明](../../.agentic-dev/tasks/reconcile/progress.md) | ops | 🟢已完成 |',
-      // A target that leaves the project root is dropped, and a row without links has no candidate.
-      '| [越界链接](../../../outside/progress.md) | ops | 🟢已完成 |',
-      '| 导出逾期名单报表 | report | 🟡待验收 |',
-      // The title cell wins when both cells carry a link.
-      '| [标题链接](titled/progress.md) | circulation | 🟡开发中（[[tasks/other/progress\\|进度]]） |',
-    ].join('\n');
-    assert.deepEqual(parseTaskBoard(markdown).rows.map(row => [row.title, row.progressPath]), [
-      ['支持图书预约', '.agentic-dev/tasks/reservation/progress'],
-      ['支持到期前续借', '.agentic-dev/tasks/renewal/progress'],
-      ['支持读者证挂失', '.agentic-dev/tasks/card-loss/progress'],
-      ['上线逾期提醒（短信渠道）', '.agentic-dev/tasks/overdue-reminder/progress'],
-      ['归还日期按闭馆时间顺延', '.agentic-dev/tasks/return-date/progress.md'],
-      ['对账脚本说明', '.agentic-dev/tasks/reconcile/progress.md'],
-      ['越界链接', ''],
-      ['导出逾期名单报表', ''],
-      ['标题链接', '.agentic-dev/tasks/titled/progress.md'],
-    ]);
-  });
-
-  it('reports an unrecognised layout and no rows when no table has both a 任务 and a 状态 column', () => {
-    const milestoneBoard = [
-      '# 任务面板',
-      '',
-      '| 里程碑 | 主题 | 状态 | 权威位置 |',
-      '|--------|------|------|----------|',
-      '| M1 | 借阅流程可用 | 进行中 | specs/borrow.md |',
-      '| M2 | 逾期提醒上线 | 规划中 | specs/reminder.md |',
-    ].join('\n');
-    assert.deepEqual(parseTaskBoard(milestoneBoard), { recognized: false, rows: [] });
-
-    // A header without the delimiter row beneath it is not a table.
-    assert.deepEqual(parseTaskBoard('| 任务 | 状态 |\n| 支持图书预约 | 🔴待开始 |'), { recognized: false, rows: [] });
-    assert.deepEqual(parseTaskBoard('# 任务面板\n\n本周推进图书预约。'), { recognized: false, rows: [] });
-    assert.deepEqual(parseTaskBoard(''), { recognized: false, rows: [] });
-    assert.deepEqual(parseTaskBoard(null), { recognized: false, rows: [] });
-  });
-
-  it('locates the columns by header in any order, with 模块 and 最后更新 optional, and tolerates CRLF', () => {
-    const markdown = [
-      '| 最后更新 | 状态 | 任务 | 模块 |',
-      '|---------:|:------|:------|:------|',
-      '| 2026-11-30 | 🔵评估中 | 支持读者证挂失 | circulation |',
-      '| 2026-11-29 | 🟢\uFE0F 已完成 | **升级检索引擎** | search |',
-      '| 2026-11-25 | 🟡 | 导出借阅凭条 | report |',
-      '| 2026-11-23 |  | 补齐闭馆日历表 | circulation |',
-      '| 2026-11-18 | ⚫已取消 |  | circulation |',
-    ].join('\r\n');
-    assert.deepEqual(parseTaskBoard(markdown), {
-      recognized: true,
-      rows: [
-        // An unknown dot is not read as a status: the row is unmarked and keeps the whole cell as its note.
-        { title: '支持读者证挂失', module: 'circulation', status: 'unmarked', note: '🔵评估中', updated: '2026-11-30', progressPath: '' },
-        { title: '升级检索引擎', module: 'search', status: 'done', note: '已完成', updated: '2026-11-29', progressPath: '' },
-        // A dot without wording, an empty status cell and a row naming no task.
-        { title: '导出借阅凭条', module: 'report', status: 'in-progress', note: '', updated: '2026-11-25', progressPath: '' },
-        { title: '补齐闭馆日历表', module: 'circulation', status: 'unmarked', note: '', updated: '2026-11-23', progressPath: '' },
-      ],
-    });
-
-    const bare = ['| 任务 | 状态 |', '|---|---|', '| 支持图书预约 | 🔴待开始 |', '| 导出逾期名单报表 | 排期中 |'].join('\n');
-    assert.deepEqual(parseTaskBoard(bare).rows, [
-      { title: '支持图书预约', module: '', status: 'not-started', note: '待开始', updated: '', progressPath: '' },
-      { title: '导出逾期名单报表', module: '', status: 'unmarked', note: '排期中', updated: '', progressPath: '' },
-    ]);
-  });
-
-  it('reads the first task table only when the board holds more than one', () => {
-    const markdown = [
-      '| 任务 | 状态 |', '|---|---|', '| 支持图书预约 | 🔴待开始 |',
-      '', '## 第二批', '',
-      '| 任务 | 状态 |', '|---|---|', '| 支持到期前续借 | 🟢已完成 |',
-    ].join('\n');
-    assert.deepEqual(parseTaskBoard(markdown).rows.map(row => row.title), ['支持图书预约']);
-  });
-
-  it('merges the rows a blank line cuts from the task table when they keep its column count', () => {
-    // A long board split by blank lines: the later segments repeat neither the header nor the delimiter row.
-    const markdown = [
-      '| 任务 | 模块 | 状态 | 最后更新 |',
-      '|------|------|------|---------|',
-      '| **支持图书预约** | circulation | 🟢 已完成（验证通过） | 2026-11-20 |',
-      '| 支持到期前续借 | circulation | 🟡 开发中（下一步：补齐续借次数校验） | 2026-11-27 |',
-      '',
-      '| **归还日期按闭馆时间顺延** | circulation | 🟢 已完成（规格验收通过） | 2026-11-18 |',
-      '| 对账脚本接入定时任务 | ops | ⚫ 已取消 | 2026-11-12 |',
-      '',
-      '| 导出逾期名单报表 | report | 🟡 待验收（待流通组现场确认） | 2026-11-17 |',
-      '| 借阅记录检索提速 | search | 排期中 | 2026-11-15 |',
-      '',
-      '状态: 🔴 待开始 | 🟡 开发中 | 🟠 暂停 | 🟢 已完成 | ⚫ 已取消',
-      '',
-      '---',
-    ].join('\n');
-    assert.deepEqual(parseTaskBoard(markdown).rows.map(row => [row.title, row.module, row.status, row.note, row.updated]), [
-      ['支持图书预约', 'circulation', 'done', '已完成（验证通过）', '2026-11-20'],
-      ['支持到期前续借', 'circulation', 'in-progress', '开发中（下一步：补齐续借次数校验）', '2026-11-27'],
-      ['归还日期按闭馆时间顺延', 'circulation', 'done', '已完成（规格验收通过）', '2026-11-18'],
-      ['对账脚本接入定时任务', 'ops', 'cancelled', '已取消', '2026-11-12'],
-      ['导出逾期名单报表', 'report', 'in-progress', '待验收（待流通组现场确认）', '2026-11-17'],
-      ['借阅记录检索提速', 'search', 'unmarked', '排期中', '2026-11-15'],
-    ]);
-  });
-
-  it('stops merging before a table that brings its own header', () => {
-    const markdown = [
-      '| 任务 | 状态 |', '|---|---|', '| 支持图书预约 | 🔴 待开始 |',
-      '', '| 归还日期按闭馆时间顺延 | 🟢 已完成 |',
-      '', '| 任务 | 状态 |', '|---|---|', '| 第二批的某项任务 | 🟡 开发中 |',
-    ].join('\n');
-    assert.deepEqual(parseTaskBoard(markdown).rows.map(row => row.title), ['支持图书预约', '归还日期按闭馆时间顺延']);
-  });
-
-  it('stops merging at a heading, a paragraph or a rule between the segments', () => {
-    for (const between of ['## 已完成', '最后状态核对：2026-11-28', '---']) {
-      const markdown = [
-        '| 任务 | 状态 |', '|---|---|', '| 支持图书预约 | 🔴 待开始 |',
-        '', '| 归还日期按闭馆时间顺延 | 🟢 已完成 |',
-        '', between, '',
-        '| 导出逾期名单报表 | 🟡 待验收 |',
-      ].join('\n');
-      assert.deepEqual(parseTaskBoard(markdown).rows.map(row => row.title), ['支持图书预约', '归还日期按闭馆时间顺延'], between);
-    }
-  });
-
-  it('leaves out a row of another cell count and stops merging there', () => {
-    const markdown = [
-      '| 任务 | 模块 | 状态 |', '|------|------|------|', '| 支持图书预约 | circulation | 🔴 待开始 |',
-      '', '| 归还日期按闭馆时间顺延 | circulation | 🟢 已完成 |',
-      '', '| 🔴 | 待开始 |',
-      '', '| 导出逾期名单报表 | report | 🟡 待验收 |',
-    ].join('\n');
-    assert.deepEqual(parseTaskBoard(markdown).rows.map(row => row.title), ['支持图书预约', '归还日期按闭馆时间顺延']);
-  });
-
-  it('resolves standard and wiki links against a custom tasksDir and blocks root escapes', () => {
-    const markdown = [
-      '| 任务 | 状态 |',
-      '|------|------|',
-      '| [相对进度](auth/progress.md) | 🟡 开发中 |',
-      '| [[auth/progress|裸 wiki 进度]] | 🟡 开发中 |',
-      '| [[tasks/billing/progress|同前缀 wiki 进度]] | 🔴 待开始 |',
-      '| [[docs/tasks/search/progress|完整前缀 wiki 进度]] | 🟢 已完成 |',
-      '| [越界标准链接](../../../outside/progress.md) | 🔴 待开始 |',
-      '| [[../../../outside/progress|越界 wiki 链接]] | 🔴 待开始 |',
-    ].join('\n');
-
-    const docsTasks = parseTaskBoard(markdown, { tasksDir: 'docs/tasks' });
-    assert.deepEqual(docsTasks.rows.map(row => [row.title, row.progressPath]), [
-      ['相对进度', 'docs/tasks/auth/progress.md'],
-      ['裸 wiki 进度', 'docs/tasks/auth/progress'],
-      ['同前缀 wiki 进度', 'docs/tasks/billing/progress'],
-      ['完整前缀 wiki 进度', 'docs/tasks/search/progress'],
-      ['越界标准链接', ''],
-      ['越界 wiki 链接', ''],
-    ]);
-
-    const topTasks = parseTaskBoard([
-      '| 任务 | 状态 |',
-      '|------|------|',
-      '| [相对进度](auth/progress.md) | 🟡 开发中 |',
-      '| [[tasks/billing/progress|顶级前缀 wiki 进度]] | 🔴 待开始 |',
-      '| [越界链接](../../outside/progress.md) | 🔴 待开始 |',
-    ].join('\n'), { tasksDir: 'tasks' });
-    assert.deepEqual(topTasks.rows.map(row => [row.title, row.progressPath]), [
-      ['相对进度', 'tasks/auth/progress.md'],
-      ['顶级前缀 wiki 进度', 'tasks/billing/progress'],
-      ['越界链接', ''],
     ]);
   });
 });
@@ -1254,6 +1101,44 @@ describe('issueRecord 进度证据', () => {
   });
 });
 
+describe('issueRecord 实施与验收记录识别', () => {
+  it('marks tickets with a top-level implementation or acceptance record', () => {
+    for (const heading of ['实施与验收记录', '实施与验收记录（2026-12-31）', '实施记录', '验收记录', '进度记录', 'Verification log']) {
+      const issue = makeIssue('01-record.md', `# 示例\n\n**Status:** open\n\n## ${heading}\n\n2026-12-31 提交 abc123，验收通过。\n`);
+      assert.equal(issue.hasImplementationRecord, true, heading);
+      assert.equal(issue.complete, false, heading);
+    }
+    const withSubheadings = makeIssue('01-sub.md', '# 示例\n\n**Status:** open\n\n## 实施与验收记录\n\n### 各任务落地\n\n- 已完成。\n');
+    assert.equal(withSubheadings.hasImplementationRecord, true);
+  });
+
+  it('ignores empty, placeholder, commented, prose and fenced mentions', () => {
+    const bodies = [
+      '# 空章节\n**Status:** open\n\n## 实施与验收记录\n',
+      '# 占位\n**Status:** open\n\n## 实施与验收记录\n\n待补充\n',
+      '# 注释占位\n**Status:** open\n\n## 实施记录\n\n<!-- 待填写 -->\n',
+      '# 只在正文提过\n**Status:** open\n\n本票尚未填写实施与验收记录。\n',
+      '# 代码块示例\n**Status:** open\n\n```md\n## 实施与验收记录\n\n示例\n```\n',
+    ];
+    for (const body of bodies) assert.equal(makeIssue('01-empty.md', body).hasImplementationRecord, false, body);
+  });
+
+  it('keeps recorded open tickets incomplete and releases neither actionable nor downstream', () => {
+    const recorded = makeIssue('01-record.md', '# 已实施待回写\n\n**Status:** ready-for-agent\n\n## 实施与验收记录\n\n提交 `fd643ec`，验证通过。\n');
+    const dependent = makeIssue('02-next.md', '# 下游\n\n**Status:** ready-for-agent\n**Blocked by:** 已实施待回写（01）\n');
+    resolveDependencies([recorded, dependent]);
+    assert.equal(recorded.hasImplementationRecord, true);
+    assert.equal(recorded.complete, false);
+    assert.equal(recorded.actionable, false);
+    assert.deepEqual(dependent.waiting, ['1']);
+    assert.equal(dependent.actionable, false);
+
+    const terminal = makeIssue('03-done.md', '# 已结案\n\n**Status:** resolved\n\n## 实施与验收记录\n\n完成。\n');
+    assert.equal(terminal.hasImplementationRecord, true);
+    assert.equal(terminal.complete, true);
+  });
+});
+
 describe('resolveDependencies 完成证据放行', () => {
   it('hashes original BOM and CRLF bytes during a real project scan', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'matt-deck-revision-'));
@@ -1560,6 +1445,7 @@ describe('listProjectDocuments', () => {
         'UPPER.MD',
         '.agentic-dev/index.md',
         '.agentic-dev/knowledge/notes.md',
+        '.agentic-dev/drafts/draft-note.md',
         '.scratch/feat/spec.md',
         'docs/guide.md',
         'docs/drafts/guide.md',
@@ -1616,7 +1502,7 @@ describe('listProjectDocuments', () => {
         'dist', 'build', 'out', 'target', 'release',
         'Library', 'Temp', 'Obj', 'Logs', 'UserSettings', 'Packages',
         '.desktop-data', '_archive', '_backup',
-        '.agentic-dev/drafts', '.agentic-dev/scratch',
+        '.agentic-dev/scratch',
       ];
       for (const dir of skipDirs) {
         await fs.mkdir(path.join(root, dir), { recursive: true });
@@ -1818,11 +1704,12 @@ describe('listProjectKnowledge', () => {
         ['research/cache.md', 'research', '缓存调研'],
       ]);
 
-      // Explicit project.dirs.knowledge overrides auto-detect
+      // Retired project.dirs.knowledge no longer overrides common-directory auto-detection.
       const configured = await listProjectKnowledge({ id: 'ext', root, dirs: { knowledge: ['custom-wiki'] } });
-      assert.deepEqual(configured.dirs, ['custom-wiki']);
+      assert.deepEqual(configured.dirs, ['docs/research', 'research']);
       assert.deepEqual(configured.files.map(f => [f.path, f.source, f.title]), [
-        ['custom-wiki/guide.md', 'custom-wiki', '内部指南'],
+        ['docs/research/oauth.md', 'docs/research', 'OAuth 调研'],
+        ['research/cache.md', 'research', '缓存调研'],
       ]);
     } finally {
       await fs.rm(base, { recursive: true, force: true });

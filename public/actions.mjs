@@ -19,6 +19,7 @@ export const ISSUE_ACTION_IDS = Object.freeze([
   'awaiting-human',
   'awaiting-acceptance',
   'awaiting-decision',
+  'awaiting-review',
   'claimed',
   'progressing',
   'done',
@@ -46,6 +47,14 @@ export function isCheckingIssueRecord(issue) {
   return Boolean(issue?.unknown?.length || issue?.cyclic || issue?.unresolvedDependency);
 }
 
+// A record exists in the body while the ticket status is not terminal: the
+// work was likely done without writing the status line back. This is a review
+// prompt only — never treated as completion and never releases downstream
+// prerequisites.
+export function needsStatusReview(issue) {
+  return Boolean(issue?.hasImplementationRecord && !issue?.complete && !issue?.cancelled);
+}
+
 /**
  * The strict actionable predicate behind both the overview entry and the
  * query command: the status is an explicit ready signal (ready-for-human
@@ -64,6 +73,7 @@ export function isActionable(issue) {
     && !issue.complete
     && !issue.cancelled
     && !issue.progressing
+    && !needsStatusReview(issue)
     && !(issue.waiting?.length)
     && !(issue.unknown?.length)
     && !issue.unresolvedDependency
@@ -85,6 +95,8 @@ function blockerActionLabel(blocker, siblings, locale) {
 export function issueAction(issue, { issues = [], locale } = {}) {
   const resolved = normalizeLocale(locale) || getLocale();
   const reasons = [];
+  const reviewPending = needsStatusReview(issue);
+  const statusText = statusToken(issue) || t('common.unrecorded', undefined, resolved);
   let id;
   if (issue.acceptance) {
     id = 'awaiting-acceptance';
@@ -122,6 +134,9 @@ export function issueAction(issue, { issues = [], locale } = {}) {
   } else if (issue.progressing) {
     id = 'progressing';
     reasons.push(String(issue.progressReason || '').trim() || t('judgment.progressFallback', undefined, resolved));
+  } else if (reviewPending && isReadyIssue(issue)) {
+    id = 'awaiting-review';
+    reasons.push(t('judgment.recordNeedsReview', { status: statusText }, resolved));
   } else if (isActionable(issue)) {
     id = 'actionable';
     reasons.push(t('judgment.readyToStart', undefined, resolved));
@@ -130,7 +145,12 @@ export function issueAction(issue, { issues = [], locale } = {}) {
     reasons.push(t('judgment.awaitsHuman', undefined, resolved));
   } else {
     id = 'idle';
-    reasons.push(t('judgment.idleStatus', { status: statusToken(issue) || t('common.unrecorded', undefined, resolved) }, resolved));
+    reasons.push(t('judgment.idleStatus', { status: statusText }, resolved));
+  }
+  if (reviewPending && id !== 'awaiting-review') {
+    reasons.push(id === 'awaiting-human'
+      ? t('judgment.recordAwaitingHumanAcceptance', undefined, resolved)
+      : t('judgment.recordNeedsReview', { status: statusText }, resolved));
   }
   return { id, label: actionLabel(id, issue, resolved), reasons };
 }
@@ -148,6 +168,7 @@ export function actionLabel(id, issue = {}, locale = getLocale()) {
     case 'awaiting-human': return t('status.awaitingHuman', undefined, locale);
     case 'awaiting-acceptance': return t('status.awaitingAcceptance', undefined, locale);
     case 'awaiting-decision': return t('status.awaitingDecision', undefined, locale);
+    case 'awaiting-review': return t('status.awaitingReview', undefined, locale);
     case 'claimed': return t('status.claimed', undefined, locale);
     case 'progressing': return t('status.progressing', undefined, locale);
     case 'done': return issue.kind === 'exploration' ? t('status.resolved', undefined, locale) : t('status.done', undefined, locale);

@@ -1,4 +1,4 @@
-import { isActionable, isCheckingIssueRecord, statusToken } from './actions.mjs';
+import { isActionable, isCheckingIssueRecord, isReadyIssue, needsStatusReview, statusToken } from './actions.mjs';
 import { t } from './i18n.mjs';
 
 // Kept under its long-standing name for existing importers; the predicate
@@ -14,6 +14,7 @@ export function issueStatusMeta(issue, statuses = {}) {
   if (issue.waiting?.length) return { label: t('status.blocked'), tone: 'red' };
   if (issue.active) return { label: /^(?:claimed|已认领)$/i.test(statusToken(issue)) ? t('status.claimed') : t('status.inProgress'), tone: 'blue' };
   if (issue.progressing) return { label: t('status.progressing'), tone: 'blue' };
+  if (needsStatusReview(issue) && isReadyIssue(issue)) return { label: t('status.awaitingReview'), tone: 'amber' };
   if (isActionable(issue)) return { label: t('status.actionable'), tone: 'cyan' };
   return { label: statuses[issue.canonicalStatus] || statuses[issue.status] || issue.status || t('common.unrecordedStatus'), tone: '' };
 }
@@ -39,26 +40,6 @@ export function issueTypeMeta(type) {
   if (!value) return null;
   return ISSUE_TYPES.find(item => item.id === value.toLowerCase())
     ?? { id: '', label: t('ticketType.other'), division: '', tone: '', value };
-}
-
-// Task board statuses in display order. The status of a task row follows the
-// coloured dot opening its status cell; `unmarked` is a row whose cell opens
-// with no known dot. Tones are the badge tone classes of the stylesheet.
-export const TASK_STATUSES = [
-  { id: 'not-started', get label() { return t('taskStatus.notStarted'); }, tone: 'red' },
-  { id: 'in-progress', get label() { return t('taskStatus.inProgress'); }, tone: 'amber' },
-  { id: 'paused', get label() { return t('taskStatus.paused'); }, tone: 'purple' },
-  { id: 'done', get label() { return t('taskStatus.done'); }, tone: 'green' },
-  { id: 'cancelled', get label() { return t('taskStatus.cancelled'); }, tone: '' },
-  { id: 'unmarked', get label() { return t('taskStatus.unmarked'); }, tone: '' },
-];
-
-/**
- * Label and tone of a task board status. A status the workbench does not know
- * reads as unmarked, so a row is never left without a badge.
- */
-export function taskStatusMeta(status) {
-  return TASK_STATUSES.find(item => item.id === status) ?? TASK_STATUSES[TASK_STATUSES.length - 1];
 }
 
 /**

@@ -1,4 +1,4 @@
-<!-- ruler-fingerprint: a8d206d6 | source-updated: 2026-12-26 12:19 -->
+<!-- ruler-fingerprint: 189111ca | source-updated: 2026-12-29 22:28 -->
 
 # Matt Deck — Agent Guide
 
@@ -53,7 +53,7 @@ Run both `npm run check` and `npm test` before considering any change done.
 - **Desktop external operations** (open folder, terminal, reveal file, open Markdown): go through `desktop/actions.mjs` allow-list checks.
 
 ### Read-only and security boundary
-- Registered project files are read-only by default. The only project write-back is human ticket acceptance in the desktop app via trusted main-window IPC (`desktop/acceptance.mjs`), which validates project registration, pending-acceptance state, expected content version, and real paths before updating ticket status. The in-progress ticket overlay is workbench-local state and never writes into project files.
+- Registered project files are read-only by default. Only trusted main-window IPC in the desktop app may perform scoped project writes: (1) human ticket acceptance (`desktop/acceptance.mjs`), which validates project registration, ticket state, expected content version, and real paths before updating ticket Markdown; and (2) declarative interactive overlay runtime state (`desktop/overlay-state.mjs`), strictly confined to `<projectRealRoot>/.matt-deck/overlays/<layerId>.deck-state.json` with no symlinks, no borrowed `allowedLinks`, read-only demo project, per-file serialized optimistic-concurrency writes/cleanup, and preservation of corrupted/unknown-version files (see `docs/adr/0003-scoped-overlay-state-writes.md`). Browser mode stays strictly read-only and never runs disk cleanup on `GET /api/deck`. Legacy `ticket-overlay.mjs` is retained for migration parsing only and is never automatically activated.
 - Keep privileged Node/Electron APIs in the `desktop/` main process. Renderer code reaches them only through `desktop/preload.cjs` and internal protocol routes, never direct Node imports.
 - Desktop uses custom protocol `app://matt` and opens no business HTTP port. Browser mode binds `127.0.0.1` only and validates `Host`/`Origin` — never expose it to a LAN or the public internet.
 - Keep user-facing strings in `public/locales/en.mjs` and `public/locales/zh-CN.mjs`; check UI layout changes in browser mode across wide/medium/narrow widths in light and dark themes with zero horizontal overflow or console/CSP errors.

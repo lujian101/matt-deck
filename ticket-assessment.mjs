@@ -17,11 +17,24 @@ const trimEnd = text => {
 };
 const trim = text => trimEnd(text).replace(new RegExp('^' + WHITE + '+'), '');
 const SKIPPED_SECTIONS = new Set(['验收记录', '实施记录', '进度记录', 'Verification log']);
+const MAP_SKIPPED_SECTIONS = new Set([
+  '当前唯一下一步', '当前推进', '当前位置', '最新断点', '当前决策顺序',
+  'current focus', 'next step', 'current position', 'frontier',
+]);
 const HEADING = new RegExp('^(#{1,6})' + WHITE + '+(.+)$');
 const METADATA = new RegExp('^(?:\\*\\*)?(?:status|状态|updated|进度回执|完成时间|提交编号)(?:\\*\\*)?' + WHITE + '*[:：]', 'iu');
 const CHECKBOX = new RegExp('^(' + WHITE + '*[-+*]' + WHITE + '+)\\[[ xX]\\]');
+const TYPE_FIELD = /^\s*(?:\*\*)?Type(?:\*\*)?\s*[:：](?:\*\*)?\s*(.+)$/im;
+const EXPLORATION_TYPE = /^(?:research|prototype|grilling|task)$/i;
 
-function sourceHash(text) {
+function isExplorationTicket(text, hasMap) {
+  if (!hasMap) return false;
+  const head = text.replace(/^\uFEFF/, '').split(/\r?\n/).slice(0, 30).join('\n');
+  const type = head.match(TYPE_FIELD)?.[1].trim() ?? '';
+  return EXPLORATION_TYPE.test(type);
+}
+
+function sourceHash(text, { isMap = false } = {}) {
   const lines = [];
   let skip = 0;
   let fence = null;
@@ -35,7 +48,10 @@ function sourceHash(text) {
       if (opening) fence = opening[1];
       else if (heading) {
         if (skip && heading[1].length <= skip) skip = 0;
-        if (SKIPPED_SECTIONS.has(trim(heading[2]))) skip = heading[1].length;
+        const title = trim(heading[2]);
+        if (SKIPPED_SECTIONS.has(title) || (isMap && MAP_SKIPPED_SECTIONS.has(title.toLowerCase()))) {
+          skip = heading[1].length;
+        }
       } else if (METADATA.test(line)) continue;
       else line = line.replace(CHECKBOX, '$1[ ]');
     }
@@ -112,7 +128,7 @@ function validate(doc) {
   // the star caps (see gradeStars), so the same reader validates both; other
   // versions stay refused.
   required(doc.schemaVersion === 1 && (doc.rubricVersion === 1 || doc.rubricVersion === 3), 'version');
-  required(doc.spec === 'spec.md' && hash(doc.specHash) && validDateTime(doc.assessedAt));
+  required((doc.spec === 'spec.md' || doc.spec === 'map.md') && hash(doc.specHash) && validDateTime(doc.assessedAt));
   required(object(doc.tickets) && Object.keys(doc.tickets).length > 0);
   for (const [key, row] of Object.entries(doc.tickets)) {
     required(TICKET_PATH.test(key), 'source');
@@ -193,7 +209,11 @@ export async function readTicketAssessment(root, relDir, issues, maxBytes, bound
     }
     const siblings = await fs.readdir(dir);
     if (!siblings.includes('assessment.json')) return undefined;
-    required(siblings.includes('spec.md'), 'source');
+    const hasSpec = siblings.includes('spec.md');
+    const hasMap = siblings.includes('map.md');
+    required(hasSpec || hasMap, 'source');
+    const anchor = hasSpec ? 'spec.md' : 'map.md';
+    const anchorReason = anchor === 'map.md' ? 'map' : 'spec';
     const doc = readJson(await readDirect(file, logical('assessment.json'), context, maxBytes));
     validate(doc);
     const issuesDir = path.join(dir, 'issues');
@@ -209,19 +229,25 @@ export async function readTicketAssessment(root, relDir, issues, maxBytes, bound
     for (const name of names) {
       const key = 'issues/' + name;
       required(TICKET_PATH.test(key), 'source');
-      inventory.set(key, sourceHash(await readDirect(path.join(issuesDir, name), logical('issues/' + name), context, maxBytes)));
+      const text = await readDirect(path.join(issuesDir, name), logical('issues/' + name), context, maxBytes);
+      inventory.set(key, {
+        fingerprint: sourceHash(text),
+        exploration: isExplorationTicket(text, hasMap),
+      });
     }
-    if (doc.specHash !== sourceHash(await readDirect(path.join(dir, 'spec.md'), logical('spec.md'), context, maxBytes))) {
-      return { status: 'stale', reason: 'spec' };
+    const anchorText = await readDirect(path.join(dir, anchor), logical(anchor), context, maxBytes);
+    if (doc.spec !== anchor || doc.specHash !== sourceHash(anchorText, { isMap: anchor === 'map.md' })) {
+      return { status: 'stale', reason: anchorReason };
     }
-    if (inventory.size !== Object.keys(doc.tickets).length || [...inventory.keys()].some(key => !Object.hasOwn(doc.tickets, key))) {
+    const requiredKeys = [...inventory.entries()].filter(([, item]) => !item.exploration).map(([key]) => key);
+    if (requiredKeys.some(key => !Object.hasOwn(doc.tickets, key)) || Object.keys(doc.tickets).some(key => !inventory.has(key))) {
       return { status: 'stale', reason: 'coverage' };
     }
-    const changed = new Set([...inventory].filter(([key, fingerprint]) => doc.tickets[key].sourceHash !== fingerprint).map(([key]) => key));
+    const changed = new Set(requiredKeys.filter(key => doc.tickets[key].sourceHash !== inventory.get(key).fingerprint));
     for (const issue of issues) {
       if (issue.kind !== 'implementation') continue;
       const key = issue.path.slice(base.length);
-      if (!inventory.has(key)) continue;
+      if (!inventory.has(key) || !Object.hasOwn(doc.tickets, key)) continue;
       if (changed.has(key)) issue.assessmentStale = true;
       else {
         const { sourceHash: omitted, ...display } = doc.tickets[key];

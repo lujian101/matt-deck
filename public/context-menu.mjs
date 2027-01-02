@@ -3,6 +3,7 @@
  */
 
 import { t } from './i18n.mjs';
+import { isOverlayLayerEnabled } from './overlays.mjs';
 
 export function normalizeRelPath(relPath) {
   return String(relPath ?? '')
@@ -67,6 +68,19 @@ export function toProjectRelativeDir(projectRoot, selectedPath) {
   }
   const rel = target.segments.slice(root.segments.length);
   return rel.length ? rel.join('/') : '.';
+}
+
+/**
+ * Parent directory of an absolute path in the same forward-slash form
+ * `joinAbsPath` produces; a single-segment path resolves to its mount root
+ * (`D:`/`/`). Null when the input is not an absolute path.
+ */
+export function parentAbsDirectory(absPath) {
+  const parsed = parseAbsPath(absPath);
+  if (!parsed) return null;
+  if (!parsed.segments.length) return null;
+  const parent = parsed.prefix + parsed.segments.slice(0, -1).join('/');
+  return parent.endsWith('/') ? parent.slice(0, -1) : parent;
 }
 
 function matchesResolvedDir(relLower, dir) {
@@ -173,9 +187,128 @@ export function buildProjectMenuItems(project, { isDesktop = false, index = 0, t
   items.push(
     { type: 'separator' },
     { id: 'refresh', label: t('contextMenu.refreshProject'), icon: 'refresh', action: 'refresh' },
-    { id: 'manage-project', label: t('common.manageRegistration'), icon: 'settings', action: 'manage-project', payload: project.id },
+    { id: 'project-settings', label: t('form.projectSettingsTitle'), icon: 'settings', action: 'project-settings', payload: project.id },
+    { id: 'manage-project', label: t('common.manageRegistration'), icon: 'pencil', action: 'manage-project', payload: project.id },
     { id: 'remove-project', label: t('common.removeRegistration'), icon: 'trash', action: 'remove-project', payload: project.id, danger: true },
   );
+  return items;
+}
+
+function matchesInteractiveAutoClear(issue, autoClearWhen) {
+  if (!issue || !Array.isArray(autoClearWhen) || !autoClearWhen.length) return false;
+  if (autoClearWhen.includes('complete') && Boolean(issue.complete)) return true;
+  if (autoClearWhen.includes('cancelled') && Boolean(issue.cancelled)) return true;
+  if (autoClearWhen.includes('awaiting-human-acceptance') && Boolean(issue.acceptance)) return true;
+  return false;
+}
+
+/**
+ * Build interactive overlay menu sections for one ticket in project preference
+ * order. Disabled layers and read-only-only layers are omitted. Browser mode
+ * keeps enabled layers visible for inspection with all actions disabled.
+ * Toggling or switching options preserves any existing note; clearing removes
+ * the note along with the selection.
+ */
+export function buildIssueOverlayMenuItems({
+  project,
+  issue,
+  overlayLayers = [],
+  overlayPrefs = {},
+  canWriteOverlay = false,
+} = {}) {
+  if (!project || !issue || !Array.isArray(overlayLayers) || !overlayLayers.length) return [];
+  const items = [];
+  for (const layer of overlayLayers) {
+    if (!layer?.id || !layer.interactive) continue;
+    if (!isOverlayLayerEnabled(layer.id, overlayPrefs, overlayLayers)) continue;
+    const schema = layer.interactive;
+    const options = Array.isArray(schema.options) ? schema.options : [];
+    if (!options.length) continue;
+
+    const state = issue.overlays?.[layer.id]?.interactive ?? null;
+    const selected = Array.isArray(state?.selected) ? state.selected : [];
+    const selectedSet = new Set(selected);
+    const declaredIds = new Set(options.map(opt => opt.id));
+    const existingNote = typeof state?.note === 'string' ? state.note : '';
+    const recordVersion = typeof state?.recordVersion === 'string' && state.recordVersion ? state.recordVersion : null;
+    const stateCorrupted = Boolean(layer.stateError);
+    const autoClearBlocked = matchesInteractiveAutoClear(issue, schema.autoClearWhen);
+    const writable = Boolean(canWriteOverlay) && !stateCorrupted;
+    const modeLabel = schema.selection === 'single'
+      ? t('overlays.interactive.singleLabel')
+      : t('overlays.interactive.multipleLabel');
+
+    if (items.length) items.push({ type: 'separator' });
+    items.push({
+      type: 'heading',
+      label: layer.label,
+      meta: modeLabel,
+    });
+
+    if (stateCorrupted) {
+      items.push({ type: 'hint', label: t('overlays.interactive.stateCorruptedHint'), tone: 'danger' });
+    } else if (!canWriteOverlay) {
+      items.push({ type: 'hint', label: t('overlays.interactive.readOnlyHint'), tone: 'neutral' });
+    } else if (autoClearBlocked) {
+      items.push({ type: 'hint', label: t('overlays.interactive.autoClearHint'), tone: 'warn' });
+    }
+
+    if (writable && !layer.stateFileExists && layer.stateRelPath) {
+      items.push({ type: 'hint', label: t('overlays.interactive.firstWriteHint', { path: layer.stateRelPath }), tone: 'neutral' });
+    }
+    for (const opt of options) {
+      const active = selectedSet.has(opt.id);
+      const disabled = !writable || (autoClearBlocked && !active);
+      let nextSelected;
+      if (schema.selection === 'single') {
+        nextSelected = selected.length === 1 && selected[0] === opt.id ? [] : [opt.id];
+      } else {
+        const nextSet = new Set(selected.filter(id => declaredIds.has(id)));
+        if (active) nextSet.delete(opt.id);
+        else nextSet.add(opt.id);
+        nextSelected = options.map(o => o.id).filter(id => nextSet.has(id))
+          .concat(selected.filter(id => !declaredIds.has(id)));
+      }
+      const nextNote = nextSelected.length ? existingNote : '';
+      items.push({
+        id: 'overlay-' + layer.id + '-' + opt.id,
+        type: 'overlay-option',
+        role: schema.selection === 'single' ? 'menuitemradio' : 'menuitemcheckbox',
+        label: opt.label,
+        tone: opt.tone,
+        checked: active,
+        disabled,
+        action: 'overlay-mark',
+        payload: {
+          projectId: project.id,
+          layerId: layer.id,
+          ticketPath: issue.path,
+          seenRecordVersion: recordVersion,
+          selected: nextSelected,
+          note: nextNote,
+        },
+      });
+    }
+
+    if (selected.length && writable) {
+      items.push({
+        id: 'overlay-' + layer.id + '-clear',
+        type: 'overlay-clear',
+        label: t('overlays.interactive.clearLayer', { label: layer.label }),
+        icon: 'circle-slash',
+        disabled: false,
+        action: 'overlay-mark',
+        payload: {
+          projectId: project.id,
+          layerId: layer.id,
+          ticketPath: issue.path,
+          seenRecordVersion: recordVersion,
+          selected: [],
+          note: '',
+        },
+      });
+    }
+  }
   return items;
 }
 
@@ -185,10 +318,12 @@ export function buildDocMenuItems({
   kind = '',
   issueKind = '',
   mapPath = '',
-  issue = null,
-  workStates = null,
   hasCheckPrompt = false,
   isDesktop = false,
+  issue = null,
+  overlayLayers = [],
+  overlayPrefs = {},
+  canWriteOverlay = false,
 } = {}) {
   const rel = normalizeRelPath(relPath);
   if (!project || !rel) return [];
@@ -203,6 +338,19 @@ export function buildDocMenuItems({
     { id: 'copy-rel', label: t('common.copyRelativePath'), icon: 'path-relative', action: 'copy', payload: rel },
     { id: 'copy-abs', label: t('common.copyAbsolutePath'), icon: 'path-absolute', action: 'copy', payload: abs },
   ];
+
+  if (resolvedKind === 'issue' && issue && Array.isArray(overlayLayers) && overlayLayers.length) {
+    const overlayItems = buildIssueOverlayMenuItems({
+      project,
+      issue,
+      overlayLayers,
+      overlayPrefs,
+      canWriteOverlay,
+    });
+    if (overlayItems.length) {
+      items.push({ type: 'separator' }, ...overlayItems);
+    }
+  }
 
   if (commands.length || hasCheckPrompt) {
     items.push({ type: 'separator' });
@@ -220,73 +368,15 @@ export function buildDocMenuItems({
     }
   }
 
-  // Workbench-local "in progress" state of a ticket. `issue` is the catalog
-  // record the menu was opened on: an open unmarked ticket can be marked, a
-  // marked one can have its note edited or be cleared, and a settled
-  // (completed or cancelled) ticket offers none of these, because nothing
-  // would survive the next snapshot. Without a record (a ticket the current
-  // snapshot no longer knows) nothing is offered.
-  const workItems = buildTicketWorkItems({ project, rel, kind: resolvedKind, issue, workStates });
-  if (workItems.length) {
-    items.push({ type: 'separator' });
-    items.push(...workItems);
-  }
-
   if (isDesktop) {
     items.push(
       { type: 'separator' },
+      { id: 'open-folder', label: t('contextMenu.openFolder'), icon: 'folder', action: 'open-folder', payload: parentAbsDirectory(abs) || abs },
       { id: 'reveal-file', label: t('contextMenu.revealFile'), icon: 'file', action: 'reveal-file', payload: abs },
       { id: 'open-file', label: t('contextMenu.openWithDefault'), icon: 'external-link', action: 'open-file', payload: abs },
     );
   }
 
-  return items;
-}
-
-/**
- * Menu items for the local work state of one ticket (see `buildDocMenuItems`).
- * The same items serve ticket cards and graph nodes: both carry the ticket's
- * project and relative path. When only the default single "in progress" state
- * is configured, keeps the classic one-click menu wording; when multiple custom
- * states exist, lists flat switch actions without nested submenus.
- */
-export function buildTicketWorkItems({ project, rel, kind = 'issue', issue = null, workStates = null } = {}) {
-  if (!project || !rel || kind !== 'issue' || !issue) return [];
-  const target = { projectId: project.id, path: rel };
-  if (issue.complete || issue.cancelled) return [];
-  const states = Array.isArray(workStates) && workStates.length ? workStates : null;
-  const isDefaultSingle = !states || (states.length === 1 && states[0]?.id === 'in-progress');
-  if (isDefaultSingle) {
-    if (issue.inProgress) {
-      return [
-        { id: 'ticket-work-note', label: t('contextMenu.editWorkNote'), icon: 'pencil', action: 'ticket-work-note', payload: target },
-        { id: 'ticket-work-clear', label: t('contextMenu.clearInProgress'), icon: 'circle-slash', action: 'ticket-work-clear', payload: target },
-      ];
-    }
-    return [
-      { id: 'ticket-work-set', label: t('contextMenu.markInProgress'), icon: 'circle-play', action: 'ticket-work-set', payload: target },
-    ];
-  }
-
-  const currentId = issue.inProgress?.state || '';
-  const items = [];
-  for (const state of states) {
-    if (!state?.id || !state?.label) continue;
-    if (issue.inProgress && state.id === currentId) continue;
-    items.push({
-      id: 'ticket-work-set-' + state.id,
-      label: t('contextMenu.setWorkState', { state: state.label }),
-      icon: 'circle-play',
-      action: 'ticket-work-set',
-      payload: { ...target, state: state.id },
-    });
-  }
-  if (issue.inProgress) {
-    items.push(
-      { id: 'ticket-work-note', label: t('contextMenu.editWorkNote'), icon: 'pencil', action: 'ticket-work-note', payload: target },
-      { id: 'ticket-work-clear', label: t('contextMenu.clearWorkState'), icon: 'circle-slash', action: 'ticket-work-clear', payload: target },
-    );
-  }
   return items;
 }
 

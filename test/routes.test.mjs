@@ -155,6 +155,34 @@ describe('transport-agnostic router', () => {
     assert.deepEqual(textPayload.toc, [], 'plain text documents return an empty outline');
   });
 
+  it('serves JSON documents pretty-printed and syntax highlighted via GET /api/doc', async () => {
+    const { route, project } = await makeRouter();
+    await fs.writeFile(path.join(project, 'difficulty.json'), '{"task":"示例任务","difficulty":4,"tags":["deep","research"]}\n', 'utf8');
+    await fs.writeFile(path.join(project, 'broken.json'), '{"task": "示例任务",,}\n', 'utf8');
+
+    const res = await route({
+      method: 'GET',
+      pathname: '/api/doc',
+      searchParams: new URLSearchParams({ project: 'sample', file: 'difficulty.json' }),
+    });
+    assert.equal(res.status, 200);
+    const payload = JSON.parse(res.body);
+    assert.equal(payload.title, 'difficulty.json');
+    assert.equal(payload.isPlainText, true);
+    assert.deepEqual(payload.toc, [], 'JSON documents return an empty outline');
+    assert.match(payload.html, /<div class="code-block">/);
+    assert.match(payload.html, /<span class="hljs-attr">&quot;difficulty&quot;<\/span><span class="hljs-punctuation">:<\/span> <span class="hljs-number">4<\/span>/, 'valid JSON is pretty-printed with highlight classes');
+
+    const brokenRes = await route({
+      method: 'GET',
+      pathname: '/api/doc',
+      searchParams: new URLSearchParams({ project: 'sample', file: 'broken.json' }),
+    });
+    assert.equal(brokenRes.status, 200);
+    const brokenPayload = JSON.parse(brokenRes.body);
+    assert.match(brokenPayload.html, /<span class="hljs-punctuation">,<\/span><span class="hljs-punctuation">,<\/span>/, 'malformed JSON keeps the original text');
+  });
+
   it('highlights fenced code through GET /api/doc and awaits spec section path rendering', async () => {
     const { route, project } = await makeRouter();
     await fs.writeFile(path.join(project, 'code.md'), '# 代码\n\n```js\nconst rendered = true;\n```\n', 'utf8');
@@ -368,20 +396,11 @@ describe('transport-agnostic router', () => {
     assert.equal(saved.projects[1].name, '第二个项目');
   });
 
-  it('validates, persists, preserves, merges, and clears project dirs via POST /api/projects', async () => {
+  it('ignores legacy project dirs payloads, strips stored dirs on write, and validates trackerRoots', async () => {
     const { root, route, configPath } = await makeRouter();
     const proj = path.join(root, 'custom-dirs-project');
-    const outside = path.join(root, 'outside-dirs');
-    await Promise.all([
-      fs.mkdir(path.join(proj, 'in'), { recursive: true }),
-      fs.mkdir(path.join(proj, 'err'), { recursive: true }),
-      fs.mkdir(path.join(proj, 'work', 'tasks'), { recursive: true }),
-      fs.mkdir(path.join(proj, 'docs', 'research'), { recursive: true }),
-      fs.mkdir(path.join(proj, 'notes'), { recursive: true }),
-      fs.mkdir(outside, { recursive: true }),
-    ]);
-    await fs.writeFile(path.join(proj, 'plain-file.md'), '# Not a dir\n', 'utf8');
-    await fs.symlink(outside, path.join(proj, 'linked-out'), process.platform === 'win32' ? 'junction' : 'dir');
+    await fs.mkdir(path.join(proj, 'docs', 'plan'), { recursive: true });
+    await fs.mkdir(path.join(proj, 'in'), { recursive: true });
 
     const post = body => route({
       method: 'POST',
@@ -390,132 +409,72 @@ describe('transport-agnostic router', () => {
       rawBody: JSON.stringify(body),
     });
 
-    // 1. Create with newline-delimited knowledge and trailing slashes
-    const created = await post({
-      root: proj,
-      name: '自定义目录项目',
-      dirs: {
-        inbox: 'in/',
-        bugs: '',
-        tasks: './work/tasks/',
-        knowledge: 'docs/research/\n./docs/research\nnotes\n',
-      },
-    });
+    const created = await post({ root: proj, name: '跟踪目录项目', trackerRoots: 'docs/plan/\n', dirs: { inbox: 'in', tasks: 'in' } });
     assert.equal(created.status, 201);
     let saved = JSON.parse(await fs.readFile(configPath, 'utf8'));
-    const record = saved.projects.find(item => item.name === '自定义目录项目');
-    assert.deepEqual(record.dirs, {
-      inbox: 'in',
-      tasks: 'work/tasks',
-      knowledge: ['docs/research', 'notes'],
-    });
-    assert.equal('bugs' in record.dirs, false);
+    let record = saved.projects.find(item => item.name === '跟踪目录项目');
+    assert.deepEqual(record.trackerRoots, ['docs/plan']);
+    assert.equal('dirs' in record, false, 'dirs payload is never persisted');
 
-    // 2. Duplicate-add without dirs preserves existing dirs
-    const dupOmit = await post({ root: proj, name: '自定义目录项目' });
-    assert.equal(dupOmit.status, 201);
+    // Dirty hand-edited dirs on disk are removed by the next config write, and omitted settings are preserved.
+    saved.projects[0].dirs = { inbox: 'in' };
+    await fs.writeFile(configPath, JSON.stringify(saved, null, 2), 'utf8');
+    const edited = await post({ id: record.id, mode: 'edit', root: proj, name: '改名项目' });
+    assert.equal(edited.status, 201);
     saved = JSON.parse(await fs.readFile(configPath, 'utf8'));
-    assert.deepEqual(saved.projects.find(item => item.id === record.id).dirs, {
-      inbox: 'in',
-      tasks: 'work/tasks',
-      knowledge: ['docs/research', 'notes'],
-    });
+    record = saved.projects.find(item => item.id === record.id);
+    assert.equal('dirs' in record, false);
+    assert.deepEqual(record.trackerRoots, ['docs/plan']);
+    assert.equal(record.name, '改名项目');
 
-    // 3. Duplicate-add with partial dirs performs non-destructive merge
-    const dupMerge = await post({
-      root: proj,
-      dirs: { bugs: 'err', inbox: '', knowledge: ['notes', 'docs/research'] },
-    });
-    assert.equal(dupMerge.status, 201);
-    saved = JSON.parse(await fs.readFile(configPath, 'utf8'));
-    assert.deepEqual(saved.projects.find(item => item.id === record.id).dirs, {
-      inbox: 'in',
-      bugs: 'err',
-      tasks: 'work/tasks',
-      knowledge: ['docs/research', 'notes'],
-    });
+    // Missing literal tracker directory names the missing path in its error.
+    const missing = await post({ id: record.id, mode: 'edit', root: proj, trackerRoots: ['no-such-dir'] });
+    assert.equal(missing.status, 400);
+    assert.match(JSON.parse(missing.body).error, /跟踪目录不存在/);
+    assert.match(JSON.parse(missing.body).error, /no-such-dir/);
 
-    // 4. Edit mode without dirs preserves existing dirs
-    const editOmit = await post({ id: record.id, mode: 'edit', root: proj, name: '改名后项目' });
-    assert.equal(editOmit.status, 201);
-    saved = JSON.parse(await fs.readFile(configPath, 'utf8'));
-    assert.deepEqual(saved.projects.find(item => item.id === record.id).dirs, {
-      inbox: 'in',
-      bugs: 'err',
-      tasks: 'work/tasks',
-      knowledge: ['docs/research', 'notes'],
-    });
-
-    // 5. Edit mode replaces dirs; all-empty or null removes dirs field completely
-    const editReplace = await post({
-      id: record.id,
-      mode: 'edit',
-      root: proj,
-      dirs: { inbox: 'in', knowledge: ['notes'] },
-    });
-    assert.equal(editReplace.status, 201);
-    saved = JSON.parse(await fs.readFile(configPath, 'utf8'));
-    assert.deepEqual(saved.projects.find(item => item.id === record.id).dirs, {
-      inbox: 'in',
-      knowledge: ['notes'],
-    });
-
-    const editClear = await post({
-      id: record.id,
-      mode: 'edit',
-      root: proj,
-      dirs: { inbox: '', bugs: '', tasks: '', knowledge: '' },
-    });
-    assert.equal(editClear.status, 201);
-    saved = JSON.parse(await fs.readFile(configPath, 'utf8'));
-    assert.equal('dirs' in saved.projects.find(item => item.id === record.id), false);
-
-    // Set again then clear with dirs: null
-    assert.equal((await post({ id: record.id, mode: 'edit', root: proj, dirs: { bugs: 'err' } })).status, 201);
-    assert.equal((await post({ id: record.id, mode: 'edit', root: proj, dirs: null })).status, 201);
-    saved = JSON.parse(await fs.readFile(configPath, 'utf8'));
-    assert.equal('dirs' in saved.projects.find(item => item.id === record.id), false);
-
-    // 6. Security & validation rejections
-    const invalidCases = [
-      [{ inbox: '/abs/path' }, /相对路径/],
-      [{ bugs: 'C:/Windows/Temp' }, /相对路径/],
-      [{ tasks: '\\root-relative' }, /相对路径/],
-      [{ inbox: '../outside-dirs' }, /超出项目目录/],
-      [{ knowledge: ['linked-out'] }, /超出项目目录/],
-      [{ tasks: 'no-such-dir' }, /不存在/],
-      [{ bugs: 'plain-file.md' }, /有效目录/],
-      ['not-an-object', /无效/],
-      [['in'], /无效/],
-    ];
-    for (const [badDirs, expectedMsg] of invalidCases) {
-      const res = await post({ id: record.id, mode: 'edit', root: proj, dirs: badDirs });
-      assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(badDirs)}`);
-      assert.match(JSON.parse(res.body).error, expectedMsg, `unexpected error for ${JSON.stringify(badDirs)}`);
-    }
-
-    // 7. trackerRoots rejects Windows drive and leading-slash absolute paths
+    // trackerRoots rejects Windows drive and leading-slash absolute paths
     for (const badRoot of ['C:/outside', 'C:outside', '\\root-rel', '/abs/root']) {
       const res = await post({ id: record.id, mode: 'edit', root: proj, trackerRoots: [badRoot] });
       assert.equal(res.status, 400, `expected 400 for trackerRoot ${badRoot}`);
       assert.match(JSON.parse(res.body).error, /相对路径/);
     }
+  });
 
-    // 8. Duplicate-add non-destructive merge sanitizes malformed prev.knowledge entries
-    const dirtyConfig = JSON.parse(await fs.readFile(configPath, 'utf8'));
-    const targetEntry = dirtyConfig.projects.find(item => item.id === record.id);
-    targetEntry.dirs = { knowledge: ['  notes  ', '', '   ', null, 123, { bad: true }] };
-    await fs.writeFile(configPath, JSON.stringify(dirtyConfig, null, 2), 'utf8');
+  it('validates, persists, exposes, and clears global defaultScanDirs via PUT /api/settings/scan-dirs', async () => {
+    const { route, configPath } = await makeRouter();
+    const getDeck = async () => JSON.parse((await route({ method: 'GET', pathname: '/api/deck' })).body);
+    const put = body => route({
+      method: 'PUT',
+      pathname: '/api/settings/scan-dirs',
+      contentType: 'application/json',
+      rawBody: JSON.stringify(body),
+    });
 
-    const cleanedMerge = await post({
-      root: proj,
-      dirs: { knowledge: ['docs/research', 'notes'] },
-    });
-    assert.equal(cleanedMerge.status, 201);
-    saved = JSON.parse(await fs.readFile(configPath, 'utf8'));
-    assert.deepEqual(saved.projects.find(item => item.id === record.id).dirs, {
-      knowledge: ['notes', 'docs/research'],
-    });
+    assert.deepEqual((await getDeck()).defaultScanDirs, []);
+
+    const savedOk = await put({ defaultScanDirs: 'docs/plan/\n./work/plan\n\n' });
+    assert.equal(savedOk.status, 200);
+    assert.deepEqual(JSON.parse(savedOk.body), { ok: true, defaultScanDirs: ['docs/plan', 'work/plan'] });
+    assert.deepEqual((await getDeck()).defaultScanDirs, ['docs/plan', 'work/plan']);
+    assert.deepEqual(JSON.parse(await fs.readFile(configPath, 'utf8')).defaultScanDirs, ['docs/plan', 'work/plan']);
+
+    // Single-segment wildcard patterns are accepted as defaults.
+    assert.equal((await put({ defaultScanDirs: ['*/.scratch'] })).status, 200);
+
+    for (const bad of ['/abs/path', 'C:/Windows', '\\root-rel', '../outside', 'docs/../../outside', 42, { inbox: 'x' }, ['ok', 123], '**/plan', 'plans*']) {
+      const res = await put({ defaultScanDirs: bad });
+      assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(bad)}`);
+      assert.ok(JSON.parse(res.body).error);
+    }
+    assert.equal((await put({})).status, 400, 'missing defaultScanDirs key is refused');
+    assert.deepEqual((await getDeck()).defaultScanDirs, ['*/.scratch'], 'rejected payloads never overwrite stored defaults');
+
+    const cleared = await put({ defaultScanDirs: '' });
+    assert.equal(cleared.status, 200);
+    assert.deepEqual(JSON.parse(cleared.body).defaultScanDirs, []);
+    assert.equal('defaultScanDirs' in JSON.parse(await fs.readFile(configPath, 'utf8')), false);
+    assert.deepEqual((await getDeck()).defaultScanDirs, []);
   });
 
   it('rejects non-JSON and oversized request bodies', async () => {
@@ -705,10 +664,13 @@ describe('transport-agnostic router', () => {
     const payload = JSON.parse(okRes.body);
     assert.equal(payload.title, 'app.json');
     assert.equal(payload.isPlainText, true);
-    assert.match(payload.html, /^<pre class="plain-text"><code>[\s\S]*<\/code><\/pre>$/);
-    assert.match(payload.html, /&lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; ok/);
+    // JSON views render in the highlighted code-block shell; hostile content
+    // stays escaped and no inline styles or handlers leak through.
+    assert.match(payload.html, /^<div class="code-block">[\s\S]*<code class="language-json">[\s\S]*<\/code><\/pre><\/div>\n$/);
+    assert.match(payload.html, /<span class="hljs-string">&quot;&lt;script&gt;alert\(1\)&lt;\/script&gt; &amp; ok&quot;<\/span>/);
     assert.equal(/\sstyle=/i.test(payload.html), false);
     assert.equal(/\sonclick=/i.test(payload.html), false);
+    assert.equal(/<script>alert/.test(payload.html), false);
 
     for (const sourceFile of ['src/app.mjs', 'src/index.ts', 'src/run.py', 'src/style.css', 'src/index.html']) {
       const sourceRes = await route({
